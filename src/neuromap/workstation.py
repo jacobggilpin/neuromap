@@ -10,15 +10,18 @@ Components:
 
 from __future__ import annotations
 
+from collections import deque
 import math
 from pathlib import Path
 from typing import Optional
 
-from PyQt5.QtCore import Qt, QThread, QMetaObject
+from PyQt5.QtCore import Qt, QThread, QMetaObject, QTimer
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QComboBox
 
+from .artifact_rejection import SpatialArtifactPipeline
 from .bci_worker import EEGRingBuffer, BCIDecoderWorker
 from .decoders.base import PredictionResult
+from .qc_hud import SignalQualityHUDWidget
 from .ui_components import MotorImageryConfidenceWidget
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -55,12 +58,25 @@ class AnalysisPanelWidget(QWidget):
 
         win_samples = max(1, int(round(2.0 * self._sfreq)))
         self.bci_buffer = EEGRingBuffer(n_channels=n_channels, window_samples=win_samples)
+        self.artifact_pipeline = SpatialArtifactPipeline(
+            sfreq=self._sfreq,
+            enable_asr=False,
+            enable_bad_ch_repair=True,
+            enable_ica_proj=False,
+            apply_to_decoder=True,
+        )
         self.bci_thread: Optional[QThread] = None
         self.bci_worker: Optional[BCIDecoderWorker] = None
         self._stream_epoch: int = 0
         self._last_result: Optional[PredictionResult] = None
+        self._latency_history: deque[float] = deque(maxlen=50)
 
         self._init_ui()
+
+        self._qc_timer = QTimer(self)
+        self._qc_timer.setInterval(400)  # 2.5 Hz low-overhead SQI HUD update
+        self._qc_timer.timeout.connect(self._update_qc_hud)
+        self._qc_timer.start()
 
         if engine is not None:
             self.attach_engine(engine)
@@ -147,6 +163,34 @@ class AnalysisPanelWidget(QWidget):
 
         layout.addWidget(canvas, stretch=1)
 
+        self.qc_hud = SignalQualityHUDWidget(self)
+        layout.addWidget(self.qc_hud)
+
+    def set_ica_projection(self, proj_matrix, enabled: bool) -> None:
+        self.artifact_pipeline.set_ica_projection(proj_matrix, enabled=enabled)
+
+    def _update_qc_hud(self) -> None:
+        win = self.bci_buffer.get_window()
+        if win is not None:
+            report = self.artifact_pipeline.sqi_estimator.evaluate(
+                win * 1e6,
+                channel_names=self.artifact_pipeline.channel_names,
+                sfreq=self._sfreq,
+            )
+            self.qc_hud.update_report(report)
+            if self.topomap_container is not None and hasattr(self.topomap_container.widget_2d, "set_channel_quality"):
+                self.topomap_container.widget_2d.set_channel_quality(report.status_map)
+        if self._latency_history:
+            arr = sorted(self._latency_history)
+            p50 = arr[len(arr) // 2]
+            p95 = arr[min(len(arr) - 1, int(len(arr) * 0.95))]
+            self.qc_hud.update_latency(
+                p50,
+                p95,
+                asr_frac=self.artifact_pipeline.last_artifact_fraction,
+                asr_enabled=self.artifact_pipeline.enable_asr,
+            )
+
     def _on_decoder_combo_changed(self, idx: int) -> None:
         target = self.decoder_combo.itemData(idx)
         if not target:
@@ -208,6 +252,7 @@ class AnalysisPanelWidget(QWidget):
             model_path=self._model_path,
             sfreq=self._sfreq,
             hop_ms=self._hop_ms,
+            artifact_pipeline=self.artifact_pipeline,
         )
         worker.moveToThread(thread)
 
@@ -285,6 +330,7 @@ class AnalysisPanelWidget(QWidget):
         if not (math.isfinite(confidence) and math.isfinite(latency_ms)):
             return
 
+        self._latency_history.append(float(latency_ms))
         conf = max(0.0, min(1.0, float(confidence)))
         if label == "Left Fist":
             color = "#38BDF8"
@@ -318,5 +364,7 @@ class AnalysisPanelWidget(QWidget):
             self.topomap_container.reset_erd()
 
     def closeEvent(self, event) -> None:
+        if hasattr(self, "_qc_timer") and self._qc_timer.isActive():
+            self._qc_timer.stop()
         self.stop_decoder()
         super().closeEvent(event)
