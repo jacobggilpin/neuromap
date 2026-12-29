@@ -361,7 +361,10 @@ class NeuromapMainWindow(QMainWindow):
 
     def _open_file_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open EEG Recording", "", "EEG Files (*.edf *.edf+ *.bdf *.csv *.txt *.tsv);;All Files (*)"
+            self,
+            "Open EEG Recording",
+            "",
+            "EEG Files (*.edf *.edf+ *.bdf *.set *.vhdr *.fif *.csv *.txt);;All Files (*)",
         )
         if path:
             self.load_eeg_path(Path(path))

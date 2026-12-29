@@ -1,4 +1,8 @@
-"""Binary EDF/EDF+ and CSV EEG parsers with automatic unit normalization to microvolts."""
+"""EEG parsers supporting EDF/EDF+, BDF (24-bit), EEGLAB (.set/.fdt), BrainVision (.vhdr), FIF, and CSV.
+
+Uses MNE-Python when installed for full OpenNeuro/BIDS format compatibility (.set, .vhdr, .bdf, .fif,
+and BIDS *_events.tsv sidecars), with a built-in pure-NumPy fallback for standard EDF and CSV files.
+"""
 
 from __future__ import annotations
 
@@ -13,11 +17,18 @@ from .config import EVENT_COLOR_MAP, StimulusEvent, normalize_channel_name
 MAX_FILE_BYTES = 250 * 1024 * 1024
 MAX_SAMPLES_PER_CH = 240_000
 
+try:
+    import mne
+
+    MNE_AVAILABLE = True
+except Exception:
+    MNE_AVAILABLE = False
+
 
 @dataclass
 class ParsedEEGFile:
     source_name: str
-    format_name: str  # "EDF" or "CSV"
+    format_name: str  # "EDF" | "BDF" | "SET" | "VHDR" | "FIF" | "CSV"
     sfreq: float
     channel_names: list[str]
     raw_channels: np.ndarray  # (C, T) float32 in µV
@@ -51,6 +62,139 @@ def generate_fallback_events(duration: float, sfreq: float) -> list[StimulusEven
     return events
 
 
+def _load_bids_events_tsv(eeg_path: Path, sfreq: float, n_samples: int, duration: float) -> list[StimulusEvent]:
+    """Load optional BIDS *_events.tsv sidecar file located alongside an OpenNeuro EEG file."""
+    stem = eeg_path.stem
+    base = re.sub(r"_eeg$", "", stem)
+    candidates = [
+        eeg_path.with_name(f"{base}_events.tsv"),
+        eeg_path.with_name(f"{stem}_events.tsv"),
+    ]
+    tsv_path = next((c for c in candidates if c.is_file()), None)
+    if tsv_path is None:
+        return []
+
+    events: list[StimulusEvent] = []
+    try:
+        lines = [ln.strip() for ln in tsv_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+        if len(lines) < 2:
+            return []
+        headers = [h.strip().lower() for h in lines[0].split("\t")]
+        if "onset" not in headers:
+            return []
+        onset_i = headers.index("onset")
+        dur_i = headers.index("duration") if "duration" in headers else -1
+        type_i = headers.index("trial_type") if "trial_type" in headers else (headers.index("value") if "value" in headers else -1)
+
+        for line in lines[1:]:
+            parts = line.split("\t")
+            if onset_i >= len(parts):
+                continue
+            try:
+                onset = float(parts[onset_i])
+            except ValueError:
+                continue
+            if not (0.0 <= onset < duration):
+                continue
+            dur = 2.0
+            if dur_i >= 0 and dur_i < len(parts):
+                try:
+                    d = float(parts[dur_i])
+                    if np.isfinite(d) and d > 0.1:
+                        dur = d
+                except ValueError:
+                    pass
+            desc = parts[type_i].strip() if (type_i >= 0 and type_i < len(parts)) else "T0"
+            eid = desc if desc in EVENT_COLOR_MAP else ("T1" if desc.upper().startswith("T1") else ("T2" if desc.upper().startswith("T2") else "T0"))
+            end_t = min(duration, onset + max(0.5, dur))
+            events.append(
+                StimulusEvent(
+                    event_id=eid,
+                    label=desc or eid,
+                    start_time=onset,
+                    end_time=end_t,
+                    start_sample=max(0, int(round(onset * sfreq))),
+                    end_sample=min(n_samples, int(round(end_t * sfreq))),
+                )
+            )
+    except Exception:
+        return []
+    return events
+
+
+def _parse_with_mne(path: Path) -> ParsedEEGFile:
+    """Load EEGLAB (.set), BrainVision (.vhdr), BDF (.bdf), FIF (.fif), or EDF via MNE-Python."""
+    if not MNE_AVAILABLE:
+        raise ValueError(
+            f"Opening '{path.suffix}' files requires MNE-Python. "
+            "Install it with: pip install mne"
+        )
+
+    low = path.name.lower()
+    if low.endswith(".set"):
+        raw = mne.io.read_raw_eeglab(str(path), preload=True, verbose=False)
+        fmt = "SET"
+    elif low.endswith(".vhdr"):
+        raw = mne.io.read_raw_brainvision(str(path), preload=True, verbose=False)
+        fmt = "VHDR"
+    elif low.endswith(".bdf"):
+        raw = mne.io.read_raw_bdf(str(path), preload=True, verbose=False)
+        fmt = "BDF"
+    elif low.endswith(".fif"):
+        raw = mne.io.read_raw_fif(str(path), preload=True, verbose=False)
+        fmt = "FIF"
+    else:
+        raw = mne.io.read_raw_edf(str(path), preload=True, verbose=False)
+        fmt = "EDF"
+
+    eeg_picks = mne.pick_types(raw.info, eeg=True, meg=False, stim=False, eog=False, emg=False, exclude=[])
+    if len(eeg_picks) == 0:
+        eeg_picks = np.arange(min(64, len(raw.ch_names)))
+    eeg_picks = eeg_picks[:64]
+
+    sfreq = float(raw.info["sfreq"])
+    n_samples = min(raw.n_times, MAX_SAMPLES_PER_CH)
+    data = raw.get_data(picks=eeg_picks, stop=n_samples) * 1e6  # MNE uses Volts -> µV
+    channel_names = [normalize_channel_name(raw.ch_names[int(i)]) for i in eeg_picks]
+    duration = n_samples / max(1.0, sfreq)
+
+    # Extract annotations from file first, then BIDS *_events.tsv sidecar
+    events: list[StimulusEvent] = []
+    if raw.annotations is not None and len(raw.annotations) > 0:
+        for onset, dur, desc in zip(raw.annotations.onset, raw.annotations.duration, raw.annotations.description):
+            onset_f = float(onset)
+            if not (0.0 <= onset_f < duration):
+                continue
+            d_str = str(desc).strip()
+            eid = d_str if d_str in EVENT_COLOR_MAP else ("T1" if d_str.startswith("T1") else ("T2" if d_str.startswith("T2") else "T0"))
+            end_t = min(duration, onset_f + max(0.5, float(dur) if dur > 0 else 2.5))
+            events.append(
+                StimulusEvent(
+                    event_id=eid,
+                    label=EVENT_COLOR_MAP[eid].name if eid in EVENT_COLOR_MAP else d_str,
+                    start_time=onset_f,
+                    end_time=end_t,
+                    start_sample=max(0, int(round(onset_f * sfreq))),
+                    end_sample=min(n_samples, int(round(end_t * sfreq))),
+                )
+            )
+    if not events:
+        events = _load_bids_events_tsv(path, sfreq, n_samples, duration)
+    if not events:
+        events = generate_fallback_events(duration, sfreq)
+
+    return ParsedEEGFile(
+        source_name=path.name,
+        format_name=fmt,
+        sfreq=sfreq,
+        channel_names=channel_names,
+        raw_channels=np.asarray(data, dtype=np.float32),
+        n_samples=n_samples,
+        duration=duration,
+        events=events,
+    )
+
+
 def parse_edf_file(path: Path) -> ParsedEEGFile:
     """Parse standard EDF / EDF+ binary file into microvolt (C, T) array + TAL events."""
     raw_bytes = path.read_bytes()
@@ -75,7 +219,7 @@ def parse_edf_file(path: Path) -> ParsedEEGFile:
     ns = num_signals
     offset = 256
     labels = [read_ascii(offset + i * 16, 16) for i in range(ns)]
-    offset += ns * 16 + ns * 80  # skip transducer
+    offset += ns * 16 + ns * 80
     phys_dims = [read_ascii(offset + i * 8, 8) for i in range(ns)]
     offset += ns * 8
     phys_mins = [float(read_ascii(offset + i * 8, 8) or -100.0) for i in range(ns)]
@@ -85,7 +229,7 @@ def parse_edf_file(path: Path) -> ParsedEEGFile:
     dig_mins = [float(read_ascii(offset + i * 8, 8) or -32768.0) for i in range(ns)]
     offset += ns * 8
     dig_maxs = [float(read_ascii(offset + i * 8, 8) or 32767.0) for i in range(ns)]
-    offset += ns * 8 + ns * 80  # skip prefiltering
+    offset += ns * 8 + ns * 80
     samples_per_record = [int(read_ascii(offset + i * 8, 8) or 0) for i in range(ns)]
 
     bytes_per_record = sum(s * 2 for s in samples_per_record)
@@ -123,11 +267,7 @@ def parse_edf_file(path: Path) -> ParsedEEGFile:
         dig_span = (dig_maxs[idx] - dig_mins[idx]) or 1.0
         phys_span = (phys_maxs[idx] - phys_mins[idx]) or 1.0
         dim = phys_dims[idx].lower()
-        unit_scale = 1.0
-        if dim in ("v", "volt", "volts"):
-            unit_scale = 1e6
-        elif dim == "mv":
-            unit_scale = 1e3
+        unit_scale = 1e6 if dim in ("v", "volt", "volts") else (1e3 if dim == "mv" else 1.0)
         slope = (phys_span / dig_span) * unit_scale
         intercept = (phys_mins[idx] - (phys_span / dig_span) * dig_mins[idx]) * unit_scale
         gains.append((slope, intercept))
@@ -171,6 +311,8 @@ def parse_edf_file(path: Path) -> ParsedEEGFile:
             cursor += sig_bytes
 
     duration = n_samples / sfreq
+    if not events:
+        events = _load_bids_events_tsv(path, sfreq, n_samples, duration)
     return ParsedEEGFile(
         source_name=path.name,
         format_name="EDF",
@@ -185,6 +327,13 @@ def parse_edf_file(path: Path) -> ParsedEEGFile:
 
 def parse_csv_file(path: Path) -> ParsedEEGFile:
     """Parse headered or raw multi-channel CSV/TSV EEG file into microvolts."""
+    low_name = path.name.lower()
+    if any(tag in low_name for tag in ("_channels.tsv", "_events.tsv", "_electrodes.tsv", "participants.tsv")):
+        raise ValueError(
+            f"'{path.name}' is a BIDS metadata file, not an EEG recording. "
+            "Please select the .set, .vhdr, .edf, .bdf, or .fif file instead."
+        )
+
     text = path.read_text(encoding="utf-8", errors="ignore")
     if len(text) > MAX_FILE_BYTES:
         raise ValueError("CSV file exceeds 250 MB safety limit.")
@@ -245,7 +394,6 @@ def parse_csv_file(path: Path) -> ParsedEEGFile:
                 except ValueError:
                     raw_channels[c, r] = 0.0
 
-    # Auto-detect Volts -> µV
     peak_abs = float(np.max(np.abs(raw_channels))) if raw_channels.size else 0.0
     if 0.0 < peak_abs < 0.01:
         raw_channels *= 1e6
@@ -270,11 +418,18 @@ def parse_csv_file(path: Path) -> ParsedEEGFile:
 
 
 def parse_eeg_file(path: Path | str) -> ParsedEEGFile:
-    """Dispatch .edf/.edf+/.bdf or .csv/.txt EEG file parsing."""
+    """Dispatch .edf, .edf+, .bdf, .set, .vhdr, .fif, or .csv EEG file parsing."""
     p = Path(path)
     low = p.name.lower()
-    if low.endswith((".edf", ".edf+", ".bdf")):
+    if low.endswith((".set", ".vhdr", ".bdf", ".fif")):
+        return _parse_with_mne(p)
+    if low.endswith((".edf", ".edf+")):
         return parse_edf_file(p)
-    if low.endswith((".csv", ".txt", ".tsv")):
+    if low.endswith((".csv", ".txt")):
         return parse_csv_file(p)
-    raise ValueError("Unsupported file format. Open an .edf, .edf+, or .csv EEG file.")
+    if low.endswith(".tsv"):
+        return parse_csv_file(p)
+    raise ValueError(
+        "Unsupported file format. Open an .edf, .edf+, .bdf, .set (EEGLAB), "
+        ".vhdr (BrainVision), .fif, or .csv EEG recording."
+    )
