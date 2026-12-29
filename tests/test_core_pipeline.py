@@ -1,4 +1,4 @@
-"""Unit tests for the local Python Neuromap core DSP, parser, SQI, EA, decoder, drift, and advisor pipeline."""
+"""Unit tests for the unified local Python Neuromap core pipeline."""
 
 from __future__ import annotations
 
@@ -7,14 +7,12 @@ import numpy as np
 
 from neuromap.config import DEFAULT_SELECTED_CHANNELS, ICA_PRESETS
 from neuromap.decoder import decode_eeg_window
-from neuromap.drift_guard import create_initial_drift_state, update_drift_guard_status
 from neuromap.dsp import (
     DspFilterConfig,
     compute_filter_transfer_gain,
     compute_multi_channel_psd,
     zero_phase_filter_channel,
 )
-from neuromap.ea_calibration import fit_instant_open_loop_ea_calibration
 from neuromap.engine import (
     create_physionet_procedural_recording,
     export_bids_metadata_json,
@@ -49,7 +47,7 @@ def test_procedural_recording_and_refilter():
     assert cleaned.filter_config.low_hz == 8.0
     csv_txt = export_filtered_csv_text(cleaned, max_rows=20)
     assert "Sample_Index,Time_Sec" in csv_txt
-    bids = json.loads(export_bids_metadata_json(cleaned, "riemannian_ts"))
+    bids = json.loads(export_bids_metadata_json(cleaned, "universal_brain_base"))
     assert bids["EEGChannelCount"] == 64
 
 
@@ -66,28 +64,27 @@ def test_sqi_and_bad_channel_interpolation():
     assert np.std(repaired[0]) > 1.0
 
 
-def test_decoder_ea_calibration_drift_and_advisor():
+def test_unified_open_ended_decoder_and_advisor():
     rec = create_physionet_procedural_recording()
-    ea = fit_instant_open_loop_ea_calibration(
-        rec.active_channels, rec.channel_names, rec.events, rec.sfreq
-    )
-    assert ea is not None
-    assert ea.trial_count >= 4
-
     win = rec.active_channels[:, 1280:1600]
     sqi = evaluate_signal_quality(win, rec.channel_names, rec.sfreq)
     psd = compute_multi_channel_psd(win[:5], rec.sfreq)
 
-    for dec_id in ("universal_brain", "riemannian_ts", "csp_lda", "fbcsp"):
-        pred = decode_eeg_window(win, rec.channel_names, rec.sfreq, dec_id, 1, sqi, True, ea)
-        assert pred.motor_label in ("Left Fist", "Rest", "Right Fist")
-        assert pred.ea_aligned is True
-        assert abs(sum(pred.probabilities.values()) - 1.0) < 1e-4
+    # Without UBM embedding (fast real-time fallback)
+    pred_local = decode_eeg_window(win, rec.channel_names, rec.sfreq, 1, sqi, True)
+    assert len(pred_local.hypotheses) == 8
+    assert abs(sum(h.score for h in pred_local.hypotheses) - 1.0) < 1e-4
+    assert pred_local.dominant_lobe
+    assert pred_local.summary_text
+    assert pred_local.ubm_active is False
 
-    drift = update_drift_guard_status(
-        create_initial_drift_state(), 10.0, 0.4, sqi, psd, pred, "motor_erd", 62
+    # With simulated 768-D UBM embedding
+    fake_emb = np.ones(768, dtype=np.float32) * 0.2
+    pred_ubm = decode_eeg_window(
+        win, rec.channel_names, rec.sfreq, 1, sqi, True, ubm_embedding=fake_emb, ubm_tokens_per_window=384
     )
-    assert len(drift.history) == 1
+    assert pred_ubm.ubm_active is True
+    assert pred_ubm.ubm_tokens_per_window == 384
 
     for goal in TASK_GOALS:
         advice = analyze_filters_locally(rec.sfreq, rec.n_channels, goal, rec.filter_config, sqi, psd)

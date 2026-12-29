@@ -1,10 +1,9 @@
-"""Left collapsible Signal Controls rail matching the Neuromap web workstation."""
+"""Left collapsible Signal Controls rail with built-in one-click Auto-Tune AI Filter."""
 
 from __future__ import annotations
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
-    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -14,6 +13,7 @@ from PyQt5.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QVBoxLayout,
     QWidget,
@@ -21,16 +21,19 @@ from PyQt5.QtWidgets import (
 
 from ..config import ICA_PRESETS
 from ..dsp import DspFilterConfig
+from ..filter_advisor import TASK_GOALS, FilterRecommendation
+from ..theme import get_palette
 
 
 class LeftControlRail(QFrame):
-    loop_mode_changed = pyqtSignal(str)  # "open_loop" | "closed_loop_sim"
     open_file_requested = pyqtSignal()
     load_physionet_requested = pyqtSignal()
     gain_uv_changed = pyqtSignal(int)
     window_sec_changed = pyqtSignal(float)
     vmax_uv_changed = pyqtSignal(int)
     apply_filter_requested = pyqtSignal(object)  # DspFilterConfig
+    auto_tune_ai_requested = pyqtSignal(str)  # task_goal
+    preview_toggle_requested = pyqtSignal(bool)
     raw_overlay_toggled = pyqtSignal(bool)
     ica_toggled = pyqtSignal(bool)
     ica_preset_changed = pyqtSignal(str)
@@ -43,7 +46,9 @@ class LeftControlRail(QFrame):
         self.setObjectName("Card")
         self._collapsed = False
         self._sfreq = 160.0
-        self.setFixedWidth(292)
+        self._is_dark = True
+        self._preview_active = False
+        self.setFixedWidth(296)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -79,11 +84,11 @@ class LeftControlRail(QFrame):
         lay.setContentsMargins(12, 12, 14, 12)
         lay.setSpacing(13)
 
-        # 1. Acquisition Mode
+        # 1. Imported EEG Dataset
         sec1 = QVBoxLayout()
         sec1.setSpacing(8)
         row1 = QHBoxLayout()
-        t1 = QLabel("Acquisition Mode")
+        t1 = QLabel("EEG Dataset")
         t1.setObjectName("SectionTitle")
         row1.addWidget(t1)
         row1.addStretch(1)
@@ -92,30 +97,8 @@ class LeftControlRail(QFrame):
         row1.addWidget(self._meta_lbl)
         sec1.addLayout(row1)
 
-        seg = QFrame()
-        seg.setObjectName("SegContainer")
-        seg_lay = QHBoxLayout(seg)
-        seg_lay.setContentsMargins(3, 3, 3, 3)
-        seg_lay.setSpacing(2)
-        self._open_loop_btn = QPushButton("Open-Loop File")
-        self._open_loop_btn.setObjectName("SegBtn")
-        self._open_loop_btn.setCheckable(True)
-        self._open_loop_btn.setChecked(True)
-        self._live_sim_btn = QPushButton("Closed-Loop Sim")
-        self._live_sim_btn.setObjectName("SegBtn")
-        self._live_sim_btn.setCheckable(True)
-        self._mode_group = QButtonGroup(self)
-        self._mode_group.addButton(self._open_loop_btn)
-        self._mode_group.addButton(self._live_sim_btn)
-        self._open_loop_btn.clicked.connect(lambda: self._emit_mode("open_loop"))
-        self._live_sim_btn.clicked.connect(lambda: self._emit_mode("closed_loop_sim"))
-        seg_lay.addWidget(self._open_loop_btn)
-        seg_lay.addWidget(self._live_sim_btn)
-        sec1.addWidget(seg)
-
         self._source_lbl = QLabel("PhysioNet S001 · Run 04")
         self._source_lbl.setObjectName("Muted")
-        self._source_lbl.setWordWrap(False)
         sec1.addWidget(self._source_lbl)
 
         file_row = QHBoxLayout()
@@ -150,12 +133,47 @@ class LeftControlRail(QFrame):
 
         lay.addWidget(self._make_divider())
 
-        # 3. Zero-Phase DSP Filters
+        # 3. Zero-Phase DSP Filters + Built-in Auto-Tune AI Filter
         sec3 = QVBoxLayout()
         sec3.setSpacing(8)
-        t3 = QLabel("Zero-Phase DSP Filters")
+        t3 = QLabel("DSP Filters & AI Auto-Tune")
         t3.setObjectName("SectionTitle")
         sec3.addWidget(t3)
+
+        self._goal_combo = QComboBox()
+        self._goal_combo.addItems(list(TASK_GOALS))
+        self._goal_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        sec3.addWidget(self._goal_combo)
+
+        self._auto_tune_btn = QPushButton("✨  Auto-Tune AI Filter")
+        self._auto_tune_btn.setObjectName("PrimaryBtn")
+        self._auto_tune_btn.setToolTip(
+            "Analyzes live SQI & PSD locally, suggests optimal parameters, and auto-applies them immediately."
+        )
+        self._auto_tune_btn.clicked.connect(
+            lambda: self.auto_tune_ai_requested.emit(self._goal_combo.currentText())
+        )
+        sec3.addWidget(self._auto_tune_btn)
+
+        # Inline suggestion summary card (shown after pressing Auto-Tune)
+        self._ai_card = QFrame()
+        self._ai_card.setObjectName("SubCard")
+        ac_lay = QVBoxLayout(self._ai_card)
+        ac_lay.setContentsMargins(9, 7, 9, 7)
+        ac_lay.setSpacing(4)
+        self._ai_title_lbl = QLabel("")
+        self._ai_title_lbl.setStyleSheet("font-weight: 600; font-size: 11px;")
+        self._ai_title_lbl.setWordWrap(True)
+        ac_lay.addWidget(self._ai_title_lbl)
+        self._ai_detail_lbl = QLabel("")
+        self._ai_detail_lbl.setObjectName("Muted")
+        self._ai_detail_lbl.setWordWrap(True)
+        ac_lay.addWidget(self._ai_detail_lbl)
+        self._ai_prev_btn = QPushButton("Show Transfer Preview on PSD")
+        self._ai_prev_btn.clicked.connect(self._toggle_preview)
+        ac_lay.addWidget(self._ai_prev_btn)
+        self._ai_card.setVisible(False)
+        sec3.addWidget(self._ai_card)
 
         grid = QGridLayout()
         grid.setSpacing(6)
@@ -184,7 +202,7 @@ class LeftControlRail(QFrame):
         grid.addWidget(self._notch_spin, 1, 2)
         sec3.addLayout(grid)
 
-        apply_btn = QPushButton("Apply Filter Parameters")
+        apply_btn = QPushButton("Apply Manual Filter")
         apply_btn.clicked.connect(self._emit_filter)
         sec3.addWidget(apply_btn)
 
@@ -208,10 +226,11 @@ class LeftControlRail(QFrame):
 
         self._ica_combo = QComboBox()
         self._ica_combo.addItems(list(ICA_PRESETS))
+        self._ica_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self._ica_combo.currentTextChanged.connect(self.ica_preset_changed.emit)
         sec4.addWidget(self._ica_combo)
 
-        self._gate_chk = QCheckBox("Artifact-gated BCI decoding")
+        self._gate_chk = QCheckBox("Artifact-gated decoding")
         self._gate_chk.setChecked(True)
         self._gate_chk.toggled.connect(self.artifact_gating_toggled.emit)
         sec4.addWidget(self._gate_chk)
@@ -276,10 +295,7 @@ class LeftControlRail(QFrame):
         self._scroll.setVisible(not self._collapsed)
         self._title_lbl.setVisible(not self._collapsed)
         self._collapse_btn.setText("›" if self._collapsed else "‹")
-        self.setFixedWidth(44 if self._collapsed else 292)
-
-    def _emit_mode(self, mode: str) -> None:
-        self.loop_mode_changed.emit(mode)
+        self.setFixedWidth(44 if self._collapsed else 296)
 
     def _on_gain_changed(self, v: int) -> None:
         self._gain_val.setText(f"{v} µV/div")
@@ -303,6 +319,28 @@ class LeftControlRail(QFrame):
             DspFilterConfig(low_hz=round(low, 1), high_hz=round(high, 1), notch_hz=round(notch, 1))
         )
 
+    def _toggle_preview(self) -> None:
+        self._preview_active = not self._preview_active
+        self._ai_prev_btn.setText("Hide PSD Preview" if self._preview_active else "Show Transfer Preview on PSD")
+        self.preview_toggle_requested.emit(self._preview_active)
+
+    def show_ai_result(self, rec: FilterRecommendation, is_dark: bool) -> None:
+        self._is_dark = is_dark
+        p = get_palette(is_dark)
+        self._ai_title_lbl.setText(f"✓ Applied: {rec.title} (+{rec.expected_snr_gain_db:.1f} dB)")
+        self._ai_title_lbl.setStyleSheet(f"color: {p.good}; font-weight: 600; font-size: 11px;")
+        self._ai_detail_lbl.setText(
+            f"{rec.low_hz}–{rec.high_hz} Hz · Notch {rec.notch_hz} Hz · "
+            f"FastICA {'ON' if rec.ica_enabled else 'OFF'}. {rec.rationale}"
+        )
+        self._ai_card.setVisible(True)
+        self._preview_active = False
+        self._ai_prev_btn.setText("Show Transfer Preview on PSD")
+
+    def clear_preview_marker(self) -> None:
+        self._preview_active = False
+        self._ai_prev_btn.setText("Show Transfer Preview on PSD")
+
     def set_recording_meta(self, source_name: str, n_channels: int, sfreq: float) -> None:
         self._sfreq = sfreq
         self._meta_lbl.setText(f"{n_channels}ch · {round(sfreq)}Hz")
@@ -325,11 +363,3 @@ class LeftControlRail(QFrame):
         if idx >= 0:
             self._ica_combo.setCurrentIndex(idx)
         self._ica_combo.blockSignals(False)
-
-    def set_loop_mode(self, mode: str) -> None:
-        self._open_loop_btn.blockSignals(True)
-        self._live_sim_btn.blockSignals(True)
-        self._open_loop_btn.setChecked(mode == "open_loop")
-        self._live_sim_btn.setChecked(mode != "open_loop")
-        self._open_loop_btn.blockSignals(False)
-        self._live_sim_btn.blockSignals(False)
