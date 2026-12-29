@@ -39,6 +39,7 @@ from .config import (
     STANDARD_64_CHANNELS, MONTAGE_2D_COORDS, UNIFIED_LUT_256, PYVISTA_CMAP
 )
 from .engine import EEGDataLoader
+from .source_imaging import InverseKernelBuilder
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -261,18 +262,30 @@ class Topomap2DWidget(QWidget):
                     'pen': pg.mkPen('#FFFFFF', width=2.5)
                 })
             else:
+                q_status = getattr(self, "_quality_status", {}).get(ch, "GOOD")
+                if q_status == "BAD":
+                    pen = pg.mkPen('#EF4444', width=2.0)
+                elif q_status == "WARN":
+                    pen = pg.mkPen('#F59E0B', width=1.6)
+                else:
+                    pen = pg.mkPen(0, 0, 0, 0)
                 spots.append({
                     'pos': (nx, ny),
                     'data': ch,
                     'size': 22,
                     'brush': pg.mkBrush(0, 0, 0, 1),
-                    'pen': pg.mkPen(0, 0, 0, 0)
+                    'pen': pen,
                 })
 
             if ch in self.label_items:
                 self.label_items[ch].setColor('#FFFFFF')
 
         self.scatter.setData(spots)
+
+    def set_channel_quality(self, status_map: Dict[str, str]) -> None:
+        """Store live SQI channel statuses (GOOD/WARN/BAD) and refresh node rings."""
+        self._quality_status = dict(status_map)
+        self._refresh_node_styles()
 
 
 # ==============================================================================
@@ -313,10 +326,10 @@ class CorticalERDHighlighter:
             name="erd_c4_marker",
         )
 
-    def update_erd(self, label: str, confidence: float) -> None:
+    def update_erd(self, label: str, confidence: float, render: bool = True) -> None:
         """Modulate contralateral C3/C4 actor opacity proportional to MI confidence."""
         if not math.isfinite(confidence):
-            self.reset()
+            self.reset(render=render)
             return
         strength = max(0.0, min(1.0, (float(confidence) - 0.5) * 2.0))
         active_opacity = self._base_opacity + strength * (
@@ -331,14 +344,16 @@ class CorticalERDHighlighter:
             self._c3_actor.prop.opacity = active_opacity
             self._c4_actor.prop.opacity = self._base_opacity
         else:
-            self.reset()
+            self.reset(render=render)
             return
-        self._plotter.render()
+        if render:
+            self._plotter.render()
 
-    def reset(self) -> None:
+    def reset(self, render: bool = True) -> None:
         self._c3_actor.prop.opacity = self._base_opacity
         self._c4_actor.prop.opacity = self._base_opacity
-        self._plotter.render()
+        if render:
+            self._plotter.render()
 
     def cleanup(self) -> None:
         for actor in (self._c3_actor, self._c4_actor):
@@ -518,10 +533,10 @@ class Brain3DWidget(QWidget):
         self.close_viewport()
         super().closeEvent(event)
 
-    def update_erd(self, label: str, confidence: float):
-        """Update C3/C4 contralateral ERD highlight opacity (only renders when active)."""
+    def update_erd(self, label: str, confidence: float, render: bool = False):
+        """Update C3/C4 contralateral ERD highlight opacity (defaults to deferred render)."""
         if self.is_active and self.erd_highlighter is not None:
-            self.erd_highlighter.update_erd(label, confidence)
+            self.erd_highlighter.update_erd(label, confidence, render=render)
 
     def reset_erd(self):
         if self.is_active and self.erd_highlighter is not None:
@@ -722,6 +737,23 @@ class Brain3DWidget(QWidget):
         self.plotter.reset_camera_clipping_range()
         self.plotter.render()
 
+    def set_cortical_mode(self, mode: str):
+        """Switch 3D cortical map mode: 'voltage', 'sloreta', or 'pattern'."""
+        self.cortical_mode = mode
+        if mode == "sloreta" and getattr(self, "_sloreta_builder", None) is None:
+            if self.brain_mesh is not None and self.valid_ch_names:
+                sensor_pts = np.array([self.elec_coord_dict[ch] for ch in self.valid_ch_names], dtype=np.float64)
+                cortex_pts = np.asarray(self.brain_mesh.points, dtype=np.float64)
+                builder = InverseKernelBuilder()
+                builder.build(sensor_pts, cortex_pts)
+                self._sloreta_builder = builder
+        if self.is_active and self.plotter is not None:
+            self.plotter.render()
+
+    def set_decoder_pattern(self, pattern_vec: Optional[np.ndarray]):
+        """Store normalized Haufe/CSP forward pattern vector (C,) for 'pattern' mode."""
+        self._decoder_pattern = None if pattern_vec is None else np.asarray(pattern_vec, dtype=np.float32)
+
     def update_voltage_frame(self, voltages_64: np.ndarray, v_scale: float = 50.0):
         if not self.is_active or not PYVISTA_AVAILABLE or self.plotter is None or self.brain_mesh is None:
             return
@@ -732,9 +764,19 @@ class Brain3DWidget(QWidget):
             return
 
         vals = voltages_64[:n_ch]
-        if self.show_heatmap and self.idw_3d_matrix is not None:
-            cortex_scalars = np.dot(self.idw_3d_matrix, vals)
-            self.brain_mesh['voltage'] = cortex_scalars
+        mode = getattr(self, "cortical_mode", "voltage")
+        if self.show_heatmap:
+            if mode == "sloreta" and getattr(self, "_sloreta_builder", None) is not None:
+                src = self._sloreta_builder.project(vals)
+                max_abs = max(float(np.max(np.abs(src))), 1e-12)
+                self.brain_mesh['voltage'] = (src / max_abs) * float(v_scale)
+            elif mode == "pattern" and getattr(self, "_decoder_pattern", None) is not None and self.idw_3d_matrix is not None:
+                pat = self._decoder_pattern[:n_ch]
+                max_abs = max(float(np.max(np.abs(pat))), 1e-12)
+                self.brain_mesh['voltage'] = np.dot(self.idw_3d_matrix, (pat / max_abs) * float(v_scale))
+            elif self.idw_3d_matrix is not None:
+                cortex_scalars = np.dot(self.idw_3d_matrix, vals)
+                self.brain_mesh['voltage'] = cortex_scalars
 
         if self.show_electrodes and self.elec_mesh is not None:
             expanded_v = np.repeat(vals, self.pts_per_sphere)
