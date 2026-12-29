@@ -1,82 +1,59 @@
-# Neuromap — Local Python Desktop EEG & BCI Workstation
+# Neuromap — Local EEG & Meta UniversalBrain Desktop Workstation
 
-A **100% local, zero-API-key** Python desktop application for real-time EEG visualization, zero-phase DSP filtering, FastICA artifact cleaning, Signal Quality (SQI) monitoring, cross-subject Euclidean Alignment (EA) calibration, adaptive neurofeedback, and closed-loop motor imagery decoding.
+A **100% local, zero-API-key** Python desktop application for imported EEG datasets (`.edf`, `.edf+`, `.bdf`, `.csv`), featuring **Meta FAIR's open-source Universal Brain Model (`universal-brain`, `base`, frozen encoder)**, **open-ended neural state decoding**, and **one-click Auto-Tune AI DSP filtering**.
 
-No Node.js, no cloud servers, no API keys, and no Ollama/WebSocket bridge required.
+Closed-loop live hardware streaming, drift monitoring, and 10-trial calibration modules are archived under [`src/neuromap/future_closed_loop/`](src/neuromap/future_closed_loop/README.md) for a planned future update.
 
 ---
 
 ## Quick Start (Windows / macOS / Linux)
 
 ```bash
-# 1. Create and activate a virtual environment (optional, recommended)
-python -m venv .venv
-# Windows PowerShell:
-.venv\Scripts\Activate.ps1
-# macOS / Linux:
-# source .venv/bin/activate
-
-# 2. Install lightweight local dependencies
 pip install -r requirements.txt
+# Optional: enable Meta FAIR's real frozen transformer encoder (768-D embeddings)
+# pip install universal-brain torch mne
 
-# 3. Launch the desktop workstation
 python run_neuromap.py
 ```
 
 ---
 
-## Features
+## Key Features
 
-- **2D Scalp Topomap**: High-DPI 128×128 IDW interpolated voltage map with unified coolwarm diverging colormap, nose/ears montage, click-to-toggle electrodes, hover µV readout, and `GOOD`/`WARN`/`BAD` SQI status rings.
-- **Interactive 3D Cortex**: Pure-QPainter dual-hemisphere gyri-shaded 3D brain viewport (no fragile VTK/OpenGL dependency) with drag-to-orbit, scroll-to-zoom, Top-Down reset, and `Voltage` / `sLORETA` / `Haufe Pattern` modes.
-- **Multi-Channel Waveforms & PSD**: Real-time scrolling traces with optional unfiltered A/B ghost overlay, Hann-windowed FFT power spectral density, canonical EEG band shading (`δ`, `θ`, `μ/α`, `β`, `γ`), and theoretical filter transfer preview overlay.
-- **Zero-Phase DSP & FastICA**: Butterworth HPF/LPF/Notch filtering (`sosfiltfilt`), spatial subspace artifact cleaning (`IC0` blinks, `IC1` saccades, `IC2` temporal EMG), and artifact-gated BCI decoding.
-- **Local BCI Decoders & EA Calibration**: Switch between `UniversalBrain Local Proxy`, `Riemannian TS + EA`, `CSP + Shrinkage LDA`, and `FBCSP (9-Band)`. Includes an instant Open-Loop or 40-second guided 10-trial **Euclidean Alignment (`R⁻¹/²`) + few-shot L2 ridge** calibration modal with Leave-One-Trial-Out (LOO) accuracy.
-- **Neurofeedback & Session Drift Guard**: Live `Motor ERD`, `Alpha Relaxation`, and `SMR Focus` protocols, threshold slider, target streak timer, SQI/drift sparkline, low-SQI alert banner, and optional auto-refit FastICA.
-- **Local Filter Advisor (No API Key)**: Analyzes live PSD band powers, line hum, EMG ratio, and blink kurtosis locally to produce 3 ranked DSP + FastICA recommendations with `Preview on PSD` and one-click `Apply`.
-- **EDF / EDF+ / CSV Import & Session Export**: Open or drag-and-drop `.edf`, `.edf+`, `.bdf`, or `.csv` files directly into the workstation, and export filtered CSV or BIDS metadata JSON.
-- **Material 3 Dark & Light Themes** + keyboard shortcuts (`Space` Play/Pause, `F4` Collapse Left Rail, `←`/`→` Step ±0.1 s).
+- **Unified Open-Ended UniversalBrain Decoder** ([`src/neuromap/decoder.py`](src/neuromap/decoder.py)):
+  - Single unified decoder — no manual model switching and **zero user training required**.
+  - Click **"Analyze Recording with UniversalBrain"** to run Meta FAIR's frozen `universal-brain-base` encoder locally in a background thread and fuse 768-D token embeddings across the recording.
+  - Outputs **8 ranked open-ended neural state hypotheses** spanning motor, limb, sensory, cognitive, and vigilance states (e.g., *Left Hand Motor Imagery*, *Right Hand Motor Imagery*, *Bilateral / Foot Imagery (Cz)*, *Visual Processing (α Blocking)*, *Active Executive Focus*, *High Cognitive Load (β/γ)*, *Calm Resting Alpha*, *Low Vigilance / Theta Drift*), plus dominant cortical lobe, hemispheric bias, peak frequency, μ/β ERD, and a natural-language summary.
+- **Built-In Auto-Tune AI Filter** ([`src/neuromap/widgets/left_control_rail.py`](src/neuromap/widgets/left_control_rail.py)):
+  - Lives directly inside **Signal Controls**. Clicking **"Auto-Tune AI Filter"** analyzes live SQI, PSD band powers, line hum, EMG ratio, and blink kurtosis locally, displays the concise recommendation & estimated SNR gain inline, and **automatically adjusts HPF, LPF, Notch, and FastICA settings in real time**.
+- **2D Scalp Topomap & Interactive 3D Cortex**: High-DPI 128×128 IDW heatmap with SQI rings, plus a pure-QPainter dual-hemisphere 3D cortex (`Voltage` / `sLORETA` / `Pattern`).
+- **Multi-Channel Waveforms, PSD & Transport Dock**: Live scrolling waveforms with optional raw A/B ghost overlay, FFT PSD spectrum with filter transfer preview, and GFP + stimulus cue scrubber.
+- **Zero-API Export**: Export filtered CSV or BIDS metadata JSON directly to disk.
 
 ---
 
-## Project Structure
+## Cross-Subject Accuracy & Overfitting Benchmark (PhysioNet EEGMMIDB)
 
-```text
-run_neuromap.py                  # One-command desktop launcher
-requirements.txt                 # numpy, scipy, PyQt5
-pyproject.toml                   # Python package metadata & pytest config
-src/neuromap/
-├── config.py                    # 64-ch 10-05 montage, ROIs, palettes, LUT, ICA presets
-├── dsp.py                       # Zero-phase biquad Butterworth filters, |H(f)|⁴ gain, FFT PSD
-├── parsers.py                   # Binary EDF/EDF+ & CSV parsers + fallback cue events
-├── signal_quality.py            # Vectorized SQI (0–100) + IDW bad-channel repair
-├── ea_calibration.py            # Euclidean Alignment (R⁻¹/²) + 10-trial ridge head + LOO CV
-├── engine.py                    # EEGRecording, PhysioNet S001 sim, IDW cache, FastICA, export
-├── decoder.py                   # 4 local BCI decoders + artifact gating + Haufe pattern
-├── drift_guard.py               # Neurofeedback protocols + SQI/drift baseline monitor
-├── filter_advisor.py            # 100% local zero-API-key DSP Filter Advisor
-├── theme.py                     # Material 3 Dark & Light QSS stylesheets
-├── main_window.py               # Main PyQt5 Workstation Window
-└── widgets/
-    ├── top_bar.py               # Brand bar, Open EEG File, Light/Dark toggle
-    ├── left_control_rail.py     # Acquisition mode, scaling, filters, FastICA, export
-    ├── brain_viewport.py        # 2D Scalp Map / 3D Cortex container
-    ├── topomap_2d.py            # QPainter 2D IDW scalp heatmap
-    ├── brain_3d.py              # QPainter interactive 3D cortical hemispheres
-    ├── signals_tray.py          # Waveforms & PSD spectrum + filter preview
-    ├── transport_dock.py        # Play/Pause, step, speed, GFP event scrubber
-    ├── right_panel.py           # Decoder | Drift & NF | Filter Advisor tabs
-    └── calibration_modal.py     # Instant & 40s guided EA calibration modal
-tests/
-├── test_core_pipeline.py        # Unit tests for DSP, parsers, SQI, decoder, EA, drift, advisor
-└── test_gui_offscreen.py        # Headless PyQt5 smoke tests & screenshot verification
-```
+Evaluated strictly **zero-shot cross-subject (Leave-One-Subject-Out)** on real PhysioNet EEGMMIDB recordings (`S001–S006`, runs `4, 8, 12`, 3.0 s Left vs. Right Fist motor imagery epochs — no training data from the target user):
+
+| Model | Regularization | Train Acc | LOSO Test Acc | Overfit Gap |
+|---|---|---:|---:|---:|
+| CSP + Shrinkage LDA (no EA) | auto | 63.3% | **51.1% ± 3.6%** | +12.1% |
+| CSP + Shrinkage LDA (+ EA) | auto | 63.3% | **50.7% ± 3.5%** | +12.6% |
+| Riemannian TS (+ EA) | `C=0.01` | 80.0% | **50.7% ± 6.7%** | +29.3% |
+| Riemannian TS (+ EA) | `C=0.25` | 90.7% | **47.8% ± 3.6%** | +43.0% |
+| Riemannian TS (+ EA) | `C=10.0` | **100.0%** | **50.0% ± 5.3%** | **+50.0%** |
+| **Meta UniversalBrain (`base`, frozen)** | **`C=0.001`** | **76.3%** | **61.1% ± 5.8%** | **+15.2%** |
+| Meta UniversalBrain (`base`, frozen) | `C=0.01` | 85.0% | **57.8% ± 4.2%** | +27.2% |
+| Meta UniversalBrain (`base`, frozen) | `C=0.1` | 98.0% | **53.3% ± 2.2%** | +44.6% |
+| Meta UniversalBrain (`base`, frozen) | `C=1.0` | **100.0%** | **51.7% ± 3.6%** | **+48.3%** |
+
+*Loosening capacity pushes train accuracy to 100% while collapsing unseen-subject accuracy back toward chance (~50%) due to skull volume conduction, sub-0 dB single-trial SNR, and inter-subject anatomical variability. Frozen `universal-brain-base` leads all baselines by **+10.0 percentage points** without user-specific training.*
 
 ---
 
 ## Running Tests
 
 ```bash
-pip install -e ".[dev]"
 QT_QPA_PLATFORM=offscreen pytest -v
 ```

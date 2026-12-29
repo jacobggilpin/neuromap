@@ -1,4 +1,8 @@
-"""Main PyQt5 Workstation Window tying together DSP, 2D/3D maps, Decoder, Drift Guard, and Local Advisor."""
+"""Main PyQt5 Workstation Window — Open-Loop Imported EEG + Unified Meta UniversalBrain + Auto-Tune AI Filter.
+
+Closed-loop hardware streaming, drift guard, and live 10-trial calibration modules are archived
+under `src/neuromap/future_closed_loop/` for a planned future update.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +12,7 @@ import sys
 import time
 import numpy as np
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QDragEnterEvent, QDropEvent, QKeySequence
 from PyQt5.QtWidgets import (
     QApplication,
@@ -23,15 +27,14 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from .config import DEFAULT_SELECTED_CHANNELS, ICA_PRESETS
-from .decoder import DecodedOutputEntry, PredictionResult, decode_eeg_window
-from .drift_guard import (
-    NEUROFEEDBACK_PROTOCOLS,
-    create_initial_drift_state,
-    update_drift_guard_status,
+from .config import DEFAULT_SELECTED_CHANNELS
+from .decoder import (
+    DecodedOutputEntry,
+    PredictionResult,
+    decode_eeg_window,
+    extract_ubm_recording_embeddings,
 )
 from .dsp import DspFilterConfig, compute_multi_channel_psd
-from .ea_calibration import EaCalibrationModel, fit_instant_open_loop_ea_calibration
 from .engine import (
     EEGRecording,
     build_recording_from_parsed_file,
@@ -40,12 +43,11 @@ from .engine import (
     export_filtered_csv_text,
     refilter_recording,
 )
-from .filter_advisor import FilterRecommendation
+from .filter_advisor import FilterRecommendation, analyze_filters_locally
 from .parsers import parse_eeg_file
 from .signal_quality import SignalQualityReport, evaluate_signal_quality
 from .theme import build_qss, get_palette
 from .widgets.brain_viewport import BrainViewport
-from .widgets.calibration_modal import RapidCalibrationDialog
 from .widgets.left_control_rail import LeftControlRail
 from .widgets.right_panel import RightIntelligencePanel
 from .widgets.signals_tray import SignalsTray
@@ -66,16 +68,37 @@ def _extract_window(channels: np.ndarray, end_sample: int, win_samples: int) -> 
     return out
 
 
+class _UbmEmbedWorker(QThread):
+    """Background worker extracting real frozen Meta UniversalBrain 768-D embeddings."""
+
+    finished_ok = pyqtSignal(object, object, int)  # centers, embeddings, n_tokens
+    failed = pyqtSignal(str)
+
+    def __init__(self, raw_uv: np.ndarray, channel_names: list[str], sfreq: float) -> None:
+        super().__init__()
+        self._raw_uv = raw_uv.copy()
+        self._channel_names = list(channel_names)
+        self._sfreq = float(sfreq)
+
+    def run(self) -> None:
+        try:
+            centers, embs, n_tokens = extract_ubm_recording_embeddings(
+                self._raw_uv, self._channel_names, self._sfreq, window_sec=3.0, stride_sec=2.0, size="base"
+            )
+            self.finished_ok.emit(centers, embs, n_tokens)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class NeuromapMainWindow(QMainWindow):
     def __init__(self, is_dark: bool = True) -> None:
         super().__init__()
-        self.setWindowTitle("Neuromap — Local EEG & BCI Workstation")
+        self.setWindowTitle("Neuromap — Local EEG & UniversalBrain Workstation")
         self.resize(1440, 880)
         self.setMinimumSize(1080, 680)
         self.setAcceptDrops(True)
 
         self._is_dark = is_dark
-        self._loop_mode = "open_loop"
         self._is_playing = True
         self._speed = 1.0
         self._gain_uv = 65.0
@@ -92,29 +115,27 @@ class NeuromapMainWindow(QMainWindow):
         self._sample_float: float = 320.0
         self._stream_epoch: int = 1
 
-        self._decoder_id = "universal_brain"
         self._prediction: PredictionResult | None = None
-        self._smoothed_score = 0.0
         self._decoded_log: list[DecodedOutputEntry] = []
         self._sqi_report: SignalQualityReport | None = None
         self._psd = compute_multi_channel_psd(self._recording.active_channels[:5, :320], self._recording.sfreq)
 
+        # Cached UniversalBrain embeddings for the active recording
+        self._ubm_centers: np.ndarray | None = None
+        self._ubm_embs: np.ndarray | None = None
+        self._ubm_tokens: int = 0
+        self._ubm_worker: _UbmEmbedWorker | None = None
+
+        # Last AI auto-tune recommendation for optional PSD preview toggle
+        self._last_ai_rec: FilterRecommendation | None = None
         self._preview_cfg: DspFilterConfig | None = None
         self._preview_title = ""
-        self._ea_model: EaCalibrationModel | None = None
-
-        self._nf_protocol = NEUROFEEDBACK_PROTOCOLS[0].id
-        self._nf_threshold = NEUROFEEDBACK_PROTOCOLS[0].default_threshold
-        self._auto_refit_ica = False
-        self._drift_status = create_initial_drift_state()
-        self._drift_dismissed = False
 
         self._last_tick = time.perf_counter()
         self._last_decode = 0.0
         self._last_sqi = 0.0
         self._last_log = 0.0
-        self._last_log_label = ""
-        self._last_auto_refit = 0.0
+        self._last_log_state = ""
 
         self._build_ui()
         self._setup_shortcuts()
@@ -134,13 +155,11 @@ class NeuromapMainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # Top Bar
         self.top_bar = TopBar(is_dark=self._is_dark)
         self.top_bar.open_file_requested.connect(self._open_file_dialog)
         self.top_bar.theme_toggle_requested.connect(self.toggle_theme)
         root.addWidget(self.top_bar)
 
-        # Error Banner
         self._error_banner = QFrame()
         self._error_banner.setObjectName("ErrorBanner")
         eb_lay = QHBoxLayout(self._error_banner)
@@ -155,28 +174,6 @@ class NeuromapMainWindow(QMainWindow):
         self._error_banner.setVisible(False)
         root.addWidget(self._error_banner)
 
-        # Drift Guard Banner
-        self._drift_banner = QFrame()
-        self._drift_banner.setObjectName("DriftBanner")
-        db_lay = QHBoxLayout(self._drift_banner)
-        db_lay.setContentsMargins(16, 5, 16, 5)
-        self._drift_lbl = QLabel("")
-        db_refit = QPushButton("Refit FastICA")
-        db_refit.clicked.connect(self._manual_refit_ica)
-        db_tune = QPushButton("Local Filter Re-Tune")
-        db_tune.setObjectName("PrimaryBtn")
-        db_tune.clicked.connect(lambda: self.right_panel.show_advisor_and_analyze())
-        db_close = QPushButton("✕")
-        db_close.setObjectName("GhostBtn")
-        db_close.clicked.connect(self._dismiss_drift_banner)
-        db_lay.addWidget(self._drift_lbl, 1)
-        db_lay.addWidget(db_refit)
-        db_lay.addWidget(db_tune)
-        db_lay.addWidget(db_close)
-        self._drift_banner.setVisible(False)
-        root.addWidget(self._drift_banner)
-
-        # Main 3-Zone Workstation Body
         body = QWidget()
         body_lay = QVBoxLayout(body)
         body_lay.setContentsMargins(12, 12, 12, 12)
@@ -185,15 +182,15 @@ class NeuromapMainWindow(QMainWindow):
         zones = QHBoxLayout()
         zones.setSpacing(12)
 
-        # Left Rail
         self.left_rail = LeftControlRail()
-        self.left_rail.loop_mode_changed.connect(self._on_loop_mode)
         self.left_rail.open_file_requested.connect(self._open_file_dialog)
         self.left_rail.load_physionet_requested.connect(self._load_physionet)
         self.left_rail.gain_uv_changed.connect(lambda v: self._set_attr("_gain_uv", float(v)))
         self.left_rail.window_sec_changed.connect(lambda v: self._set_attr("_window_sec", float(v)))
         self.left_rail.vmax_uv_changed.connect(lambda v: self._set_attr("_vmax_uv", float(v)))
         self.left_rail.apply_filter_requested.connect(self._apply_filter_config)
+        self.left_rail.auto_tune_ai_requested.connect(self._run_auto_tune_ai)
+        self.left_rail.preview_toggle_requested.connect(self._on_preview_toggle)
         self.left_rail.raw_overlay_toggled.connect(lambda v: self._set_attr("_show_raw_overlay", bool(v)))
         self.left_rail.ica_toggled.connect(self._toggle_ica)
         self.left_rail.ica_preset_changed.connect(self._change_ica_preset)
@@ -202,7 +199,6 @@ class NeuromapMainWindow(QMainWindow):
         self.left_rail.export_bids_requested.connect(self._export_bids)
         zones.addWidget(self.left_rail)
 
-        # Center Stage (BrainViewport + SignalsTray)
         center = QVBoxLayout()
         center.setSpacing(12)
         self.brain_viewport = BrainViewport()
@@ -216,23 +212,13 @@ class NeuromapMainWindow(QMainWindow):
         center.addWidget(self.signals_tray)
         zones.addLayout(center, 1)
 
-        # Right Panel
         self.right_panel = RightIntelligencePanel()
-        self.right_panel.decoder_changed.connect(self._on_decoder_changed)
+        self.right_panel.run_ubm_requested.connect(self._start_ubm_analysis)
         self.right_panel.clear_log_requested.connect(self._clear_log)
-        self.right_panel.open_calibration_requested.connect(self._open_calibration_modal)
-        self.right_panel.nf_protocol_changed.connect(self._on_nf_protocol)
-        self.right_panel.nf_threshold_changed.connect(lambda v: self._set_attr("_nf_threshold", int(v)))
-        self.right_panel.auto_refit_ica_toggled.connect(lambda v: self._set_attr("_auto_refit_ica", bool(v)))
-        self.right_panel.manual_refit_ica_requested.connect(self._manual_refit_ica)
-        self.right_panel.reset_drift_baseline_requested.connect(self._reset_drift_baseline)
-        self.right_panel.preview_filter_requested.connect(self._on_preview_filter)
-        self.right_panel.apply_recommendation_requested.connect(self._apply_recommendation)
         zones.addWidget(self.right_panel)
 
         body_lay.addLayout(zones, 1)
 
-        # Bottom Transport Dock
         self.transport_dock = TransportDock()
         self.transport_dock.toggle_play_requested.connect(self._toggle_play)
         self.transport_dock.step_requested.connect(self._step_sample)
@@ -265,8 +251,15 @@ class NeuromapMainWindow(QMainWindow):
 
     def _sync_meta(self) -> None:
         self.left_rail.set_recording_meta(self._recording.source_name, self._recording.n_channels, self._recording.sfreq)
-        self.left_rail.sync_filter_state(self._recording.filter_config, self._recording.ica_enabled, self._recording.ica_preset)
-        self.left_rail.set_loop_mode(self._loop_mode)
+        self.left_rail.sync_filter_state(
+            self._recording.filter_config, self._recording.ica_enabled, self._recording.ica_preset
+        )
+
+    def _nearest_ubm_embedding(self, sample_idx: int) -> np.ndarray | None:
+        if self._ubm_centers is None or self._ubm_embs is None or self._ubm_centers.size == 0:
+            return None
+        idx = int(np.argmin(np.abs(self._ubm_centers - sample_idx)))
+        return self._ubm_embs[idx]
 
     def _on_frame_tick(self) -> None:
         now = time.perf_counter()
@@ -293,7 +286,6 @@ class NeuromapMainWindow(QMainWindow):
         win_samples = max(64, int(round(self._recording.sfreq * 2.0)))
         win = _extract_window(self._recording.active_channels, self._current_sample, win_samples)
 
-        prev_sqi_ts = self._last_sqi
         if do_sqi:
             self._last_sqi = now
             self._sqi_report = evaluate_signal_quality(
@@ -308,62 +300,36 @@ class NeuromapMainWindow(QMainWindow):
                 sel_idx = list(range(min(8, self._recording.n_channels)))
             self._psd = compute_multi_channel_psd(win[sel_idx], self._recording.sfreq)
 
+            ubm_emb = self._nearest_ubm_embedding(self._current_sample)
             pred = decode_eeg_window(
                 window_uv=win,
                 channel_names=self._recording.channel_names,
                 sfreq=self._recording.sfreq,
-                decoder_id=self._decoder_id,
                 stream_epoch=self._stream_epoch,
                 sqi_report=self._sqi_report,
                 artifact_gating_enabled=self._artifact_gating,
-                ea_calibration=self._ea_model,
+                ubm_embedding=ubm_emb,
+                ubm_tokens_per_window=self._ubm_tokens,
             )
             self._prediction = pred
-            raw_bipolar = pred.probabilities["Left Fist"] - pred.probabilities["Right Fist"]
-            self._smoothed_score = self._smoothed_score * 0.72 + raw_bipolar * 0.28
 
-            if pred.motor_label != self._last_log_label or (now - self._last_log >= 1.6):
+            if pred.primary_state != self._last_log_state or (now - self._last_log >= 1.8):
                 self._last_log = now
-                self._last_log_label = pred.motor_label
+                self._last_log_state = pred.primary_state
                 entry = DecodedOutputEntry(
                     entry_id=f"{now:.3f}-{self._current_sample}",
                     timestamp_sec=self._current_sample / max(1.0, self._recording.sfreq),
                     wall_time=datetime.now().strftime("%H:%M:%S"),
-                    decoder_id=pred.decoder_id,
-                    motor_label=pred.motor_label,
-                    cognitive_state=pred.cognitive_state,
-                    decoded_text=pred.decoded_text,
+                    primary_state=pred.primary_state,
+                    category=pred.category,
+                    summary_text=pred.summary_text,
                     confidence=pred.confidence,
                     laterality_index=pred.laterality_index,
+                    dominant_lobe=pred.dominant_lobe,
                     latency_ms=pred.latency_ms,
-                    artifact_gated=pred.artifact_gated,
+                    ubm_active=pred.ubm_active,
                 )
                 self._decoded_log = [entry, *self._decoded_log][:36]
-
-        if do_sqi and self._sqi_report is not None:
-            dt_sec = min(1.5, now - prev_sqi_ts) if prev_sqi_ts > 0 else 0.4
-            self._drift_status = update_drift_guard_status(
-                prev=self._drift_status,
-                time_sec=self._current_sample / max(1.0, self._recording.sfreq),
-                dt_sec=dt_sec,
-                sqi_report=self._sqi_report,
-                psd=self._psd,
-                prediction=self._prediction,
-                protocol=self._nf_protocol,
-                threshold=self._nf_threshold,
-            )
-            show_banner = self._drift_status.sqi_alert_active and not self._drift_dismissed and bool(self._drift_status.alert_message)
-            self._drift_banner.setVisible(show_banner)
-            if show_banner and self._drift_status.alert_message:
-                self._drift_lbl.setText(f"Drift Guard: {self._drift_status.alert_message}")
-
-            if self._auto_refit_ica and self._sqi_report.aggregate_sqi < 70.0 and (now - self._last_auto_refit > 15.0):
-                self._last_auto_refit = now
-                self._stream_epoch += 1
-                self._recording = refilter_recording(
-                    self._recording, self._recording.filter_config, True, ICA_PRESETS[1]
-                )
-                self._sync_meta()
 
     def _refresh_views(self) -> None:
         s_idx = max(0, min(self._recording.n_samples - 1, self._current_sample))
@@ -385,24 +351,10 @@ class NeuromapMainWindow(QMainWindow):
             self._preview_title,
             self._is_dark,
         )
-        self.right_panel.update_state(
-            self._prediction,
-            self._smoothed_score,
-            self._decoded_log,
-            self._sqi_report,
-            self._psd,
-            self._recording.sfreq,
-            self._recording.n_channels,
-            self._recording.filter_config,
-            self._ea_model,
-            self._drift_status,
-            self._is_dark,
-        )
-        self.transport_dock.update_state(
-            self._recording, s_idx, self._is_playing, self._is_dark, self._loop_mode
-        )
+        self.right_panel.update_state(self._prediction, self._decoded_log, self._sqi_report, self._is_dark)
+        self.transport_dock.update_state(self._recording, s_idx, self._is_playing, self._is_dark, "open_loop")
 
-    # --- Event handlers ---
+    # --- Event Handlers ---
     def _show_error(self, msg: str) -> None:
         self._error_lbl.setText(msg)
         self._error_banner.setVisible(True)
@@ -413,6 +365,17 @@ class NeuromapMainWindow(QMainWindow):
         )
         if path:
             self.load_eeg_path(Path(path))
+
+    def _reset_ubm_cache(self) -> None:
+        self._ubm_centers = None
+        self._ubm_embs = None
+        self._ubm_tokens = 0
+        self.right_panel.set_ubm_badge("Ready", False)
+        self.right_panel.set_ubm_busy(
+            False,
+            "Zero-shot frozen transformer encoder (768-D tokens) — no training required. "
+            "Run on imported recording to fuse real neural embeddings.",
+        )
 
     def load_eeg_path(self, path: Path) -> None:
         self._error_banner.setVisible(False)
@@ -425,13 +388,10 @@ class NeuromapMainWindow(QMainWindow):
             self._current_sample = start_s
             present = [ch for ch in DEFAULT_SELECTED_CHANNELS if ch in self._recording.channel_names]
             self._selected_channels = present or self._recording.channel_names[:6]
-            self._loop_mode = "open_loop"
             self._decoded_log = []
             self._preview_cfg = None
             self._preview_title = ""
-            self._ea_model = None
-            self._drift_status = create_initial_drift_state()
-            self._drift_dismissed = False
+            self._reset_ubm_cache()
             self._sync_meta()
             self._run_pipeline(force=True)
             self._refresh_views()
@@ -445,20 +405,50 @@ class NeuromapMainWindow(QMainWindow):
         self._sample_float = 320.0
         self._current_sample = 320
         self._selected_channels = list(DEFAULT_SELECTED_CHANNELS)
-        self._loop_mode = "open_loop"
         self._decoded_log = []
         self._preview_cfg = None
-        self._ea_model = None
-        self._drift_status = create_initial_drift_state()
-        self._drift_dismissed = False
+        self._reset_ubm_cache()
         self._sync_meta()
         self._run_pipeline(force=True)
         self._refresh_views()
 
-    def _on_loop_mode(self, mode: str) -> None:
-        self._loop_mode = mode
-        if mode == "closed_loop_sim":
-            self._is_playing = True
+    def _run_auto_tune_ai(self, task_goal: str) -> None:
+        """Suggest optimal local DSP + FastICA parameters and immediately auto-apply them."""
+        advice = analyze_filters_locally(
+            sfreq=self._recording.sfreq,
+            n_channels=self._recording.n_channels,
+            task_goal=task_goal,
+            current_filters=self._recording.filter_config,
+            sqi=self._sqi_report,
+            psd=self._psd,
+        )
+        best = advice.recommendations[0]
+        self._last_ai_rec = best
+        self._stream_epoch += 1
+        cfg = DspFilterConfig(low_hz=best.low_hz, high_hz=best.high_hz, notch_hz=best.notch_hz)
+        self._recording = refilter_recording(self._recording, cfg, best.ica_enabled, best.ica_preset)
+        self._preview_cfg = None
+        self._preview_title = ""
+        self._sync_meta()
+        self.left_rail.show_ai_result(best, self._is_dark)
+        self._run_pipeline(force=True)
+        self._refresh_views()
+
+    def _on_preview_toggle(self, enabled: bool) -> None:
+        if enabled and self._last_ai_rec is not None:
+            r = self._last_ai_rec
+            self._preview_cfg = DspFilterConfig(low_hz=r.low_hz, high_hz=r.high_hz, notch_hz=r.notch_hz)
+            self._preview_title = r.title
+            self.signals_tray.show_psd_tab()
+        else:
+            self._preview_cfg = None
+            self._preview_title = ""
+        self._refresh_views()
+
+    def _clear_preview(self) -> None:
+        self._preview_cfg = None
+        self._preview_title = ""
+        self.left_rail.clear_preview_marker()
         self._refresh_views()
 
     def _apply_filter_config(self, cfg: DspFilterConfig) -> None:
@@ -466,7 +456,7 @@ class NeuromapMainWindow(QMainWindow):
         self._recording = refilter_recording(self._recording, cfg, self._recording.ica_enabled, self._recording.ica_preset)
         self._preview_cfg = None
         self._preview_title = ""
-        self.right_panel.clear_preview_marker()
+        self.left_rail.clear_preview_marker()
         self._run_pipeline(force=True)
         self._refresh_views()
 
@@ -482,93 +472,38 @@ class NeuromapMainWindow(QMainWindow):
         self._run_pipeline(force=True)
         self._refresh_views()
 
-    def _manual_refit_ica(self) -> None:
-        self._stream_epoch += 1
-        preset = self._recording.ica_preset if self._recording.ica_enabled else ICA_PRESETS[1]
-        self._recording = refilter_recording(self._recording, self._recording.filter_config, True, preset)
-        self._drift_dismissed = False
-        self._sync_meta()
+    def _start_ubm_analysis(self) -> None:
+        if self._ubm_worker is not None and self._ubm_worker.isRunning():
+            return
+        self.right_panel.set_ubm_busy(True, "Loading Meta FAIR UniversalBrain (base) & extracting 768-D tokens…")
+        self.right_panel.set_ubm_badge("Running…", False)
+        self._ubm_worker = _UbmEmbedWorker(
+            self._recording.raw_channels, self._recording.channel_names, self._recording.sfreq
+        )
+        self._ubm_worker.finished_ok.connect(self._on_ubm_done)
+        self._ubm_worker.failed.connect(self._on_ubm_failed)
+        self._ubm_worker.start()
+
+    def _on_ubm_done(self, centers: np.ndarray, embs: np.ndarray, n_tokens: int) -> None:
+        self._ubm_centers = centers
+        self._ubm_embs = embs
+        self._ubm_tokens = n_tokens
+        self.right_panel.set_ubm_badge("UBM Active", True)
+        self.right_panel.set_ubm_busy(
+            False,
+            f"Fused {embs.shape[0]} windows × {embs.shape[1]}-D frozen UniversalBrain embeddings "
+            f"({n_tokens} tokens/window). Scrub timeline to inspect.",
+        )
         self._run_pipeline(force=True)
         self._refresh_views()
 
-    def _dismiss_drift_banner(self) -> None:
-        self._drift_dismissed = True
-        self._drift_banner.setVisible(False)
-
-    def _reset_drift_baseline(self) -> None:
-        self._drift_status = create_initial_drift_state()
-        self._drift_dismissed = False
-        self._drift_banner.setVisible(False)
-        self._run_pipeline(force=True)
-        self._refresh_views()
-
-    def _on_preview_filter(self, rec: FilterRecommendation | None) -> None:
-        if rec is None:
-            self._preview_cfg = None
-            self._preview_title = ""
-        else:
-            self._preview_cfg = DspFilterConfig(low_hz=rec.low_hz, high_hz=rec.high_hz, notch_hz=rec.notch_hz)
-            self._preview_title = rec.title
-            self.signals_tray.show_psd_tab()
-        self._refresh_views()
-
-    def _clear_preview(self) -> None:
-        self._preview_cfg = None
-        self._preview_title = ""
-        self.right_panel.clear_preview_marker()
-        self._refresh_views()
-
-    def _apply_recommendation(self, rec: FilterRecommendation) -> None:
-        self._stream_epoch += 1
-        cfg = DspFilterConfig(low_hz=rec.low_hz, high_hz=rec.high_hz, notch_hz=rec.notch_hz)
-        self._recording = refilter_recording(self._recording, cfg, rec.ica_enabled, rec.ica_preset)
-        self._preview_cfg = None
-        self._preview_title = ""
-        self._drift_dismissed = False
-        self.right_panel.clear_preview_marker()
-        self._sync_meta()
-        self._run_pipeline(force=True)
-        self._refresh_views()
-
-    def _on_decoder_changed(self, dec_id: str) -> None:
-        self._decoder_id = dec_id
-        self._run_pipeline(force=True)
-        self._refresh_views()
+    def _on_ubm_failed(self, err: str) -> None:
+        self.right_panel.set_ubm_badge("Fallback", False)
+        self.right_panel.set_ubm_busy(False, f"UniversalBrain unavailable ({err}). Using local spectral decoder.")
 
     def _clear_log(self) -> None:
         self._decoded_log = []
         self._refresh_views()
-
-    def _on_nf_protocol(self, pid: str) -> None:
-        self._nf_protocol = pid
-        meta = next((x for x in NEUROFEEDBACK_PROTOCOLS if x.id == pid), NEUROFEEDBACK_PROTOCOLS[0])
-        self._nf_threshold = meta.default_threshold
-        self._refresh_views()
-
-    def _open_calibration_modal(self) -> None:
-        win_samples = max(64, int(round(self._recording.sfreq * 2.0)))
-        dlg = RapidCalibrationDialog(
-            channel_names=self._recording.channel_names,
-            sfreq=self._recording.sfreq,
-            has_recording_events=len(self._recording.events) >= 4,
-            current_model=self._ea_model,
-            get_live_window=lambda: _extract_window(self._recording.active_channels, self._current_sample, win_samples),
-            on_run_instant=lambda: fit_instant_open_loop_ea_calibration(
-                self._recording.active_channels,
-                self._recording.channel_names,
-                self._recording.events,
-                self._recording.sfreq,
-            ),
-            is_dark=self._is_dark,
-            parent=self,
-        )
-        dlg.setStyleSheet(build_qss(get_palette(self._is_dark)))
-        dlg.exec_()
-        if dlg.model_changed:
-            self._stream_epoch += 1
-            self._ea_model = dlg.result_model
-            self._run_pipeline(force=True)
-            self._refresh_views()
 
     def _toggle_channel(self, ch: str) -> None:
         if ch in self._selected_channels:
@@ -592,8 +527,6 @@ class NeuromapMainWindow(QMainWindow):
         self._refresh_views()
 
     def _step_sample(self, delta: int) -> None:
-        if self._loop_mode != "open_loop":
-            return
         nxt = max(0, min(self._recording.n_samples - 1, int(self._sample_float) + delta))
         self._sample_float = float(nxt)
         self._current_sample = nxt
@@ -614,12 +547,11 @@ class NeuromapMainWindow(QMainWindow):
 
     def _export_bids(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export BIDS Metadata JSON", "sub-01_task-motorimagery_eeg.json", "JSON (*.json)"
+            self, "Export BIDS Metadata JSON", "sub-01_task-eeg.json", "JSON (*.json)"
         )
         if path:
-            Path(path).write_text(export_bids_metadata_json(self._recording, self._decoder_id), encoding="utf-8")
+            Path(path).write_text(export_bids_metadata_json(self._recording, "universal_brain_base"), encoding="utf-8")
 
-    # Drag & drop EDF/CSV
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
@@ -631,6 +563,8 @@ class NeuromapMainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._timer.stop()
+        if self._ubm_worker is not None and self._ubm_worker.isRunning():
+            self._ubm_worker.wait(2000)
         super().closeEvent(event)
 
 
