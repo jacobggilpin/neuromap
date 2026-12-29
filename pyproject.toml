@@ -27,6 +27,9 @@ bci = [
     "brainflow>=5.10",
     "pylsl>=1.16",
 ]
+bids = [
+    "mne-bids>=0.14",
+]
 dev = [
     "pytest>=7.4",
     "psutil>=5.9",
