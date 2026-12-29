@@ -1,13 +1,15 @@
 """
-neuromap - Topographic Viewports Architecture (Phase 4.03)
+neuromap - Topographic Viewports Architecture (Phase 4.03 + Real-Time C3/C4 ERD Hook)
 Targeted for 1920x1200 Display | High-DPI | Dark Modern Theme
 
 Components:
 - TopomapColorbarWidget: Horizontal voltage colorbar (µV) with unified coolwarm palette.
 - Topomap2DWidget: 128x128 regularized multiquadric interpolation, anti-aliased smoothstep boundary mask,
   Phase 3 aesthetics (no filled grey, crisp white labels, prominent circular badges on selected channels).
+- CorticalERDHighlighter: Zero-reallocation PyVista overlay highlighting contralateral C3/C4 ERD.
 - Brain3DWidget: Anatomical cortical surface mesh (data/human-brain.glb), bilateral symmetry (Z <-> -Z across 27 pairs),
-  midline longitudinal fissure bridge (Z = 0.0), outward surface normal offset (+0.055), and cold-standby pause.
+  midline longitudinal fissure bridge (Z = 0.0), outward surface normal offset (+0.055), cold-standby pause,
+  and live C3/C4 motor imagery ERD highlighting.
 - TopomapContainerWidget: QStackedWidget switching between 2D Topomap and 3D Brain.
 """
 
@@ -268,7 +270,7 @@ class Topomap2DWidget(QWidget):
         for ch in self.valid_ch_names:
             nx, ny = MONTAGE_2D_COORDS[ch]
             is_on = self.data_loader.channel_state.is_selected(ch)
-            
+
             if is_on:
                 c_hex = self.data_loader.channel_colors.get(ch, '#00A3FF')
                 spots.append({
@@ -294,6 +296,69 @@ class Topomap2DWidget(QWidget):
 
 
 # ==============================================================================
+# PHASE 3: REAL-TIME C3/C4 CONTRALATERAL ERD HIGHLIGHTER (ZERO-REALLOCATION)
+# ==============================================================================
+
+class CorticalERDHighlighter:
+    """Zero-reallocation PyVista overlay highlighting contralateral C3/C4 ERD."""
+    def __init__(
+        self,
+        plotter,
+        c3_pos: Tuple[float, float, float] | np.ndarray,
+        c4_pos: Tuple[float, float, float] | np.ndarray,
+        radius: float = 0.16,
+        base_opacity: float = 0.12,
+        max_opacity: float = 0.85,
+    ) -> None:
+        self._plotter = plotter
+        self._base_opacity = base_opacity
+        self._max_opacity = max_opacity
+
+        # Pre-allocate C3 (left hemisphere) and C4 (right hemisphere) cortical markers
+        c3_mesh = pv.Sphere(radius=radius, center=tuple(c3_pos))
+        c4_mesh = pv.Sphere(radius=radius, center=tuple(c4_pos))
+
+        self._c3_actor = self._plotter.add_mesh(
+            c3_mesh,
+            color="#F59E0B",  # Amber -> Right Fist triggers contralateral C3 ERD
+            opacity=base_opacity,
+            smooth_shading=True,
+            name="erd_c3_marker",
+        )
+        self._c4_actor = self._plotter.add_mesh(
+            c4_mesh,
+            color="#38BDF8",  # Cyan -> Left Fist triggers contralateral C4 ERD
+            opacity=base_opacity,
+            smooth_shading=True,
+            name="erd_c4_marker",
+        )
+
+    def update_erd(self, label: str, confidence: float) -> None:
+        """Modulate contralateral C3/C4 actor opacity proportional to MI confidence."""
+        strength = max(0.0, min(1.0, (confidence - 0.5) * 2.0))
+        active_opacity = self._base_opacity + strength * (
+            self._max_opacity - self._base_opacity
+        )
+        if label == "Left Fist":
+            # Left hand imagery -> Right hemisphere (C4) ERD
+            self._c4_actor.prop.opacity = active_opacity
+            self._c3_actor.prop.opacity = self._base_opacity
+        elif label == "Right Fist":
+            # Right hand imagery -> Left hemisphere (C3) ERD
+            self._c3_actor.prop.opacity = active_opacity
+            self._c4_actor.prop.opacity = self._base_opacity
+        else:
+            self.reset()
+            return
+        self._plotter.render()
+
+    def reset(self) -> None:
+        self._c3_actor.prop.opacity = self._base_opacity
+        self._c4_actor.prop.opacity = self._base_opacity
+        self._plotter.render()
+
+
+# ==============================================================================
 # PHASE 4: 3D CORTICAL TOPOMAP (COLD-STANDBY & RIGOROUS SURFACE PINNING)
 # ==============================================================================
 
@@ -310,6 +375,7 @@ class Brain3DWidget(QWidget):
     - Cold-Standby Optimization:
       * Fully stops VTK rendering and IDW math when unselected or dissolved.
       * Disabling electrodes hides both base spheres and selection halos.
+    - Live C3/C4 contralateral ERD highlight hook via CorticalERDHighlighter.
     """
     def __init__(self, data_loader: EEGDataLoader, parent=None):
         super().__init__(parent)
@@ -322,6 +388,7 @@ class Brain3DWidget(QWidget):
         self.elec_actor = None
         self.highlight_actor = None
         self.scalar_bar_actor = None
+        self.erd_highlighter: Optional[CorticalERDHighlighter] = None
         self.pts_per_sphere = 1
 
         self.show_heatmap = True
@@ -403,6 +470,12 @@ class Brain3DWidget(QWidget):
             self._load_and_prepare_mesh()
             self._precompute_3d_idw()
             self._build_3d_electrodes()
+            if "C3" in self.elec_coord_dict and "C4" in self.elec_coord_dict:
+                self.erd_highlighter = CorticalERDHighlighter(
+                    plotter=self.plotter,
+                    c3_pos=self.elec_coord_dict["C3"],
+                    c4_pos=self.elec_coord_dict["C4"],
+                )
             self.reset_camera_view()
         else:
             lbl = QLabel("PyVista / PyVistaQt not available.\n3D Brain Viewport Disabled.")
@@ -419,10 +492,19 @@ class Brain3DWidget(QWidget):
         self.is_active = True
         self.reset_camera_view()
 
+    def update_erd(self, label: str, confidence: float):
+        """Update C3/C4 contralateral ERD highlight opacity (only renders when active)."""
+        if self.is_active and self.erd_highlighter is not None:
+            self.erd_highlighter.update_erd(label, confidence)
+
+    def reset_erd(self):
+        if self.is_active and self.erd_highlighter is not None:
+            self.erd_highlighter.reset()
+
     def _load_and_prepare_mesh(self):
         self.plotter.set_background('#0E0F14')
         model_path = os.path.join("data", "human-brain.glb")
-        
+
         raw_mesh = None
         if os.path.exists(model_path):
             try:
@@ -837,6 +919,15 @@ class TopomapContainerWidget(QWidget):
         self._refresh_button_styles()
         self.mode_changed.emit(self.current_mode)
 
+    def update_erd(self, label: str, confidence: float):
+        """Pass live MI prediction down to the 3D ERD highlighter if initialized."""
+        if self.widget_3d is not None:
+            self.widget_3d.update_erd(label, confidence)
+
+    def reset_erd(self):
+        if self.widget_3d is not None:
+            self.widget_3d.reset_erd()
+
     def update_active_badge(self, count: int):
         self.active_badge.setText(f"{count} / 64 Active")
 
@@ -867,5 +958,3 @@ class TopomapContainerWidget(QWidget):
         """
         self.btn_2d.setStyleSheet(active_style if self.current_mode == "2D" else inactive_style)
         self.btn_3d.setStyleSheet(active_style if self.current_mode == "3D" else inactive_style)
-
-

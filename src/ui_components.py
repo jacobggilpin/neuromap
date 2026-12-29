@@ -1,5 +1,5 @@
 """
-neuromap - UI Components Architecture (Phase 4.03)
+neuromap - UI Components Architecture (Phase 4.03 + Real-Time MI Confidence Gauge)
 Targeted for 1920x1200 Display | High-DPI | Dark Modern Theme
 
 Components:
@@ -8,6 +8,7 @@ Components:
 - SpotifyPlaybackBar: Transport bar with step backward/forward (1s), NoFocus policy, and speeds [0.1x, 0.25x, 0.5x, 1.0x].
 - HeaderWidget: Branding, channel count, and CSV export.
 - ControlSidebarWidget: Collapsible panel (240px <-> 36px) with speed, gain, window, topomap limit, and FastICA controls.
+- MotorImageryConfidenceWidget: Centered bipolar confidence gauge (Left Fist / C4 vs. Right Fist / C3) with EMA smoothing.
 """
 
 from typing import Dict, List, Tuple, Optional, Set
@@ -937,3 +938,110 @@ class ControlSidebarWidget(QFrame):
             print("[WARN] Invalid DSP filter parameters entered.")
 
 
+# ==============================================================================
+# REAL-TIME MOTOR IMAGERY BCI CONFIDENCE GAUGE (PHASE 3)
+# ==============================================================================
+
+class _BipolarGaugeBar(QWidget):
+    """Custom-painted centered horizontal gauge for Left (-1) vs. Right (+1) MI."""
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._signed_score: float = 0.0  # -1.0 (Left Fist) to +1.0 (Right Fist)
+        self.setMinimumHeight(22)
+        self.setMaximumHeight(26)
+
+    def set_signed_score(self, score: float) -> None:
+        self._signed_score = max(-1.0, min(1.0, score))
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        rect = QRectF(self.rect()).adjusted(1.0, 2.0, -1.0, -2.0)
+        mid_x = rect.center().x()
+        half_w = rect.width() / 2.0
+
+        # Background track
+        painter.setPen(QPen(QColor("#3A3F4B"), 1.0))
+        painter.setBrush(QColor("#1E222A"))
+        painter.drawRoundedRect(rect, 4.0, 4.0)
+
+        # Active fill bar extending from center
+        if abs(self._signed_score) > 0.01:
+            fill_w = abs(self._signed_score) * half_w
+            if self._signed_score < 0:
+                fill_rect = QRectF(mid_x - fill_w, rect.top() + 1, fill_w, rect.height() - 2)
+                color = QColor("#38BDF8")  # Cyan -> Left Fist (C4 ERD)
+            else:
+                fill_rect = QRectF(mid_x, rect.top() + 1, fill_w, rect.height() - 2)
+                color = QColor("#F59E0B")  # Amber -> Right Fist (C3 ERD)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(color)
+            painter.drawRoundedRect(fill_rect, 3.0, 3.0)
+
+        # Center 50% chance marker
+        painter.setPen(QPen(QColor("#9CA3AF"), 1.5))
+        painter.drawLine(int(mid_x), int(rect.top()), int(mid_x), int(rect.bottom()))
+        painter.end()
+
+
+class MotorImageryConfidenceWidget(QWidget):
+    """Real-time Motor Imagery BCI status and EMA-smoothed bipolar confidence bar."""
+    def __init__(self, ema_alpha: float = 0.35, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._alpha = ema_alpha
+        self._smoothed_score: float = 0.0
+
+        self._title_label = QLabel("MI Decoder: Idle")
+        self._title_label.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        self._title_label.setStyleSheet("color: #E5E7EB;")
+
+        self._latency_label = QLabel("-- ms")
+        self._latency_label.setFont(QFont("Consolas", 8))
+        self._latency_label.setStyleSheet("color: #9CA3AF;")
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.addWidget(self._title_label)
+        header.addStretch()
+        header.addWidget(self._latency_label)
+
+        self._gauge = _BipolarGaugeBar(self)
+
+        axis_row = QHBoxLayout()
+        axis_row.setContentsMargins(0, 0, 0, 0)
+        left_lbl = QLabel("Left Fist (C4)")
+        right_lbl = QLabel("Right Fist (C3)")
+        for lbl in (left_lbl, right_lbl):
+            lbl.setFont(QFont("Segoe UI", 8))
+            lbl.setStyleSheet("color: #9CA3AF;")
+        axis_row.addWidget(left_lbl)
+        axis_row.addStretch()
+        axis_row.addWidget(right_lbl)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(4)
+        layout.addLayout(header)
+        layout.addWidget(self._gauge)
+        layout.addLayout(axis_row)
+
+    def update_prediction(self, label: str, confidence: float, latency_ms: float) -> None:
+        """Update gauge from BCIDecoderWorker.prediction_ready signal."""
+        # Map [0.5, 1.0] confidence to [0.0, 1.0] magnitude, signed by class
+        strength = max(0.0, min(1.0, (confidence - 0.5) * 2.0))
+        raw_signed = -strength if label == "Left Fist" else strength
+        self._smoothed_score = (
+            self._alpha * raw_signed + (1.0 - self._alpha) * self._smoothed_score
+        )
+
+        self._gauge.set_signed_score(self._smoothed_score)
+        self._title_label.setText(f"MI Decoder: {label} ({confidence * 100:.1f}%)")
+        self._latency_label.setText(f"{latency_ms:.2f} ms")
+
+    def reset(self) -> None:
+        self._smoothed_score = 0.0
+        self._gauge.set_signed_score(0.0)
+        self._title_label.setText("MI Decoder: Idle")
+        self._latency_label.setText("-- ms")

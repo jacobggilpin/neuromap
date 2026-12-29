@@ -1,5 +1,5 @@
 """
-neuromap - Core Engine Architecture (Phase 4.03)
+neuromap - Core Engine Architecture (Phase 4.03 + Real-Time BCI Ring Buffer Hook)
 Targeted for 1920x1200 Display | High-DPI | Dark Modern Theme
 
 Components:
@@ -7,7 +7,7 @@ Components:
 - SharedInterpolationCache: Precomputed 128x128 2D regularized multiquadric IDW matrix & anti-aliased edge mask.
 - EEGDataLoader: Dataset ingestion, MNE-Python / procedural EEG, zero-phase DSP filters,
   and dynamic FastICA artifact removal engine.
-- PlaybackEngine: High-precision wall-clock ticker.
+- PlaybackEngine: High-precision wall-clock ticker with optional EEGRingBuffer streaming hook.
 """
 
 import os
@@ -109,7 +109,7 @@ class SharedInterpolationCache:
     def __init__(self, channel_names: List[str]):
         self.channel_names = channel_names
         self.grid_res_2d = 128
-        
+
         # 1. High-Resolution 2D Grid
         x = np.linspace(-1.05, 1.05, self.grid_res_2d)
         y = np.linspace(-1.05, 1.05, self.grid_res_2d)
@@ -192,10 +192,10 @@ class EEGDataLoader:
                 print("[INFO] Fetching PhysioNet Subject 1, Run 4...")
                 raw_fnames = eegbci.load_data(1, [4], update_path=False)
                 raw = mne.io.read_raw_edf(raw_fnames[0], preload=True, verbose=False)
-                
+
                 raw_chs = [ch.strip('.') for ch in raw.ch_names]
                 std_upper_map = {ch.upper(): ch for ch in STANDARD_64_CHANNELS}
-                
+
                 matched_indices = []
                 final_names = []
                 for idx, r_ch in enumerate(raw_chs):
@@ -208,16 +208,16 @@ class EEGDataLoader:
                 if len(matched_indices) >= 60:
                     data = data[matched_indices, :]
                     self.channel_names = STANDARD_64_CHANNELS.copy()
-                    
+
                     if data.shape[0] < 64:
                         pad_ch = np.zeros((64 - data.shape[0], data.shape[1]), dtype=data.dtype)
                         data = np.vstack([data, pad_ch])
-                    
+
                     self.raw_data = data[:64, :] * 1e6
                     self.sfreq = float(raw.info['sfreq'])
                     self.n_channels, self.n_samples = self.raw_data.shape
                     self.duration = self.n_samples / self.sfreq
-                    
+
                     try:
                         events_arr, event_dict = mne.events_from_annotations(raw, verbose=False)
                         rev_dict = {v: k for k, v in event_dict.items()}
@@ -276,12 +276,11 @@ class EEGDataLoader:
                 b_wave = np.hanning(dur_pts) * 75.0
                 blink_train[b_idx:b_idx + dur_pts] += b_wave
 
-        self.raw_data[0, :] += blink_train * 1.0  # Fp1
-        self.raw_data[1, :] += blink_train * 1.15 # Fpz
-        self.raw_data[2, :] += blink_train * 1.0  # Fp2
+        self.raw_data[0, :] += blink_train * 1.0   # Fp1
+        self.raw_data[1, :] += blink_train * 1.15  # Fpz
+        self.raw_data[2, :] += blink_train * 1.0   # Fp2
 
         # Embed lateral saccade artifacts onto F7 / F8
-        saccade_train = np.zeros(self.n_samples, dtype=np.float32)
         for s_time in np.arange(5.0, self.duration - 3.0, 9.0):
             s_idx = int(s_time * self.sfreq)
             dur_pts = int(0.25 * self.sfreq)
@@ -331,7 +330,7 @@ class EEGDataLoader:
 
         self.base_filtered_data = self.filtered_data.copy()
         self._compute_gfp_envelope()
-        
+
         # Decompose FastICA
         self.decompose_fastica()
 
@@ -418,7 +417,7 @@ class EEGDataLoader:
 
         dt = (time.perf_counter() - t0) * 1000.0
         print(f"[SUCCESS] FastICA completed in {dt:.1f}ms. Ranked: IC0=Blink, IC1=Saccade, IC2=EMG.")
-        
+
         self.apply_ica_rejection(self.ica_preset)
 
     def apply_ica_rejection(self, preset: str = "Ocular / Blinks (IC0)"):
@@ -480,7 +479,7 @@ class EEGDataLoader:
 
 
 # ==============================================================================
-# PLAYBACK ENGINE (HIGH PRECISION TICKER)
+# PLAYBACK ENGINE (HIGH PRECISION TICKER + BCI RING BUFFER HOOK)
 # ==============================================================================
 
 class PlaybackEngine(QObject):
@@ -493,6 +492,7 @@ class PlaybackEngine(QObject):
         self.is_playing = False
         self.playback_speed = 1.0
         self.current_sample = 0
+        self.ring_buffer = None  # Attached by AnalysisPanelWidget (EEGRingBuffer)
 
         self.timer = QTimer()
         self.timer.setInterval(30)  # ~33 FPS wall-clock ticker
@@ -524,6 +524,8 @@ class PlaybackEngine(QObject):
 
     def seek_sample(self, sample_idx: int):
         self.current_sample = max(0, min(self.data_loader.n_samples - 1, sample_idx))
+        if self.ring_buffer is not None:
+            self.ring_buffer.clear()
         t_sec = self.current_sample / self.data_loader.sfreq
         self.frame_changed.emit(self.current_sample, t_sec)
 
@@ -553,13 +555,18 @@ class PlaybackEngine(QObject):
         dt = now - self._last_tick_time
         self._last_tick_time = now
 
+        prev_sample = self.current_sample
         delta_samples = dt * self.data_loader.sfreq * self.playback_speed
         self.current_sample += int(round(delta_samples))
 
         if self.current_sample >= self.data_loader.n_samples:
             self.current_sample = 0
+            if self.ring_buffer is not None:
+                self.ring_buffer.clear()
+        elif self.ring_buffer is not None and self.data_loader.filtered_data is not None:
+            if self.current_sample > prev_sample:
+                chunk = self.data_loader.filtered_data[:, prev_sample:self.current_sample]
+                self.ring_buffer.push(chunk)
 
         t_sec = self.current_sample / self.data_loader.sfreq
         self.frame_changed.emit(self.current_sample, t_sec)
-
-
