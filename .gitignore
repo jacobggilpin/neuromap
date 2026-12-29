@@ -3,6 +3,18 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# Packaging / build artifacts
+build/
+dist/
+*.egg-info/
+
+# Test and type-check caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
 # IDE and OS files
 .vscode/
 .idea/
@@ -12,13 +24,21 @@ Thumbs.db
 # Virtual environments (if created inside the project folder)
 env/
 venv/
+.venv/
 .conda/
 
-# Large EEG Data and logs (CRITICAL)
+# Trained models and serialized artifacts
+models/
+*.joblib
+*.pkl
+
+# Large EEG datasets, caches, exports, and logs
 *.edf
 *.fif
 *.set
 *.fdt
 *.bdf
 *.log
+filtered_eeg_export.csv
 data/
+mne_data/

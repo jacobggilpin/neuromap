@@ -27,34 +27,10 @@ try:
 except ImportError:
     MNE_AVAILABLE = False
 
-# ==============================================================================
-# AUTOMATIC PATH BOOTSTRAP (Supports root execution, src/neuromap layout & VS Code)
-# ==============================================================================
-import sys
-from pathlib import Path
-_root = Path(__file__).resolve().parent
-for _cand in [
-    _root / 'src' / 'neuromap',
-    _root / 'src',
-    _root,
-    _root.parent / 'src' / 'neuromap',
-    _root.parent / 'src',
-    _root.parent,
-]:
-    _cand_str = str(_cand)
-    if _cand.is_dir() and _cand_str not in sys.path:
-        sys.path.insert(0, _cand_str)
-
-try:
-    from neuromap.config import (
-        STANDARD_64_CHANNELS, PALETTE_COLORS, EVENT_COLOR_MAP,
-        MONTAGE_2D_COORDS, StimulusEvent
-    )
-except (ImportError, ModuleNotFoundError):
-    from config import (
-        STANDARD_64_CHANNELS, PALETTE_COLORS, EVENT_COLOR_MAP,
-        MONTAGE_2D_COORDS, StimulusEvent
-    )
+from .config import (
+    STANDARD_64_CHANNELS, PALETTE_COLORS, EVENT_COLOR_MAP,
+    MONTAGE_2D_COORDS, StimulusEvent
+)
 
 # ==============================================================================
 # CENTRALIZED CHANNEL STATE & CACHE MANAGERS
@@ -80,16 +56,16 @@ class CentralizedChannelState(QObject):
         else:
             self.selected_channels.add(ch)
             active = True
-        self.selection_changed.emit(self.selected_channels)
+        self.selection_changed.emit(set(self.selected_channels))
         return active
 
     def select_all(self):
         self.selected_channels = set(self.channel_names)
-        self.selection_changed.emit(self.selected_channels)
+        self.selection_changed.emit(set(self.selected_channels))
 
     def clear_all(self):
         self.selected_channels.clear()
-        self.selection_changed.emit(self.selected_channels)
+        self.selection_changed.emit(set(self.selected_channels))
 
     def is_selected(self, ch: str) -> bool:
         return ch in self.selected_channels
@@ -193,45 +169,47 @@ class EEGDataLoader:
                 raw_fnames = eegbci.load_data(1, [4], update_path=False)
                 raw = mne.io.read_raw_edf(raw_fnames[0], preload=True, verbose=False)
 
-                raw_chs = [ch.strip('.') for ch in raw.ch_names]
-                std_upper_map = {ch.upper(): ch for ch in STANDARD_64_CHANNELS}
+                raw_chs = [ch.strip('.').upper() for ch in raw.ch_names]
+                raw_upper_to_idx = {r_ch: idx for idx, r_ch in enumerate(raw_chs)}
 
-                matched_indices = []
-                final_names = []
-                for idx, r_ch in enumerate(raw_chs):
-                    r_clean = r_ch.upper()
-                    if r_clean in std_upper_map:
-                        matched_indices.append(idx)
-                        final_names.append(std_upper_map[r_clean])
+                # Reorder strictly to STANDARD_64_CHANNELS; zero-fill any missing channel at its own index
+                data_raw = raw.get_data()
+                matched_count = 0
+                ordered_data = np.zeros((len(STANDARD_64_CHANNELS), data_raw.shape[1]), dtype=np.float64)
+                for std_idx, ch in enumerate(STANDARD_64_CHANNELS):
+                    src_idx = raw_upper_to_idx.get(ch.upper())
+                    if src_idx is not None:
+                        ordered_data[std_idx, :] = data_raw[src_idx, :]
+                        matched_count += 1
 
-                data = raw.get_data()
-                if len(matched_indices) >= 60:
-                    data = data[matched_indices, :]
+                if matched_count >= 60:
                     self.channel_names = STANDARD_64_CHANNELS.copy()
-
-                    if data.shape[0] < 64:
-                        pad_ch = np.zeros((64 - data.shape[0], data.shape[1]), dtype=data.dtype)
-                        data = np.vstack([data, pad_ch])
-
-                    self.raw_data = data[:64, :] * 1e6
+                    self.raw_data = ordered_data * 1e6  # µV for visualization
                     self.sfreq = float(raw.info['sfreq'])
                     self.n_channels, self.n_samples = self.raw_data.shape
                     self.duration = self.n_samples / self.sfreq
 
+                    self.events.clear()
                     try:
                         events_arr, event_dict = mne.events_from_annotations(raw, verbose=False)
                         rev_dict = {v: k for k, v in event_dict.items()}
-                        for ev in events_arr:
+                        ann_durations = (
+                            list(raw.annotations.duration)
+                            if raw.annotations is not None and len(raw.annotations) > 0
+                            else []
+                        )
+                        for idx_ev, ev in enumerate(events_arr):
                             sample = int(ev[0])
                             eid = rev_dict.get(ev[2], f"T{ev[2]}")
                             t_start = sample / self.sfreq
+                            dur = float(ann_durations[idx_ev]) if idx_ev < len(ann_durations) and ann_durations[idx_ev] > 0 else 4.0
                             self.events.append(StimulusEvent(
                                 event_id=eid,
                                 label=EVENT_COLOR_MAP.get(eid, {}).get('name', eid),
                                 start_time=t_start,
-                                end_time=t_start + 4.0,
+                                end_time=t_start + dur,
                                 start_sample=sample,
-                                end_sample=min(self.n_samples, sample + int(4.0 * self.sfreq))
+                                end_sample=min(self.n_samples, sample + int(round(dur * self.sfreq)))
                             ))
                     except Exception:
                         self._generate_synthetic_events()
@@ -253,11 +231,12 @@ class EEGDataLoader:
         self.n_channels = 64
         self.channel_names = STANDARD_64_CHANNELS.copy()
 
+        rng = np.random.default_rng(42)
         t = np.linspace(0, self.duration, self.n_samples, endpoint=False)
         self.raw_data = np.zeros((self.n_channels, self.n_samples), dtype=np.float32)
 
         for i in range(self.n_channels):
-            pink_noise = np.cumsum(np.random.randn(self.n_samples)) * 0.4
+            pink_noise = np.cumsum(rng.standard_normal(self.n_samples)) * 0.4
             pink_noise -= scipy.signal.savgol_filter(pink_noise, 501, 2)
             alpha_carrier = 14.0 * np.sin(2 * np.pi * 10.2 * t + (i * 0.18))
             beta_carrier = 5.0 * np.sin(2 * np.pi * 21.0 * t + (i * 0.35))
@@ -313,20 +292,28 @@ class EEGDataLoader:
             idx += 1
 
     def apply_dsp_filters(self, l_freq: float = 1.0, h_freq: float = 40.0, notch_freq: float = 60.0):
-        print(f"[INFO] Filtering EEG: Bandpass [{l_freq}-{h_freq} Hz], Notch [{notch_freq} Hz]...")
-        self.filtered_data = np.zeros_like(self.raw_data)
+        if self.raw_data is None or self.raw_data.shape[1] == 0:
+            raise ValueError("Cannot filter empty or unloaded EEG data.")
         nyq = 0.5 * self.sfreq
+        if not (0.0 < l_freq < h_freq < nyq):
+            raise ValueError(f"Bandpass cutoffs must satisfy 0 < l_freq < h_freq < {nyq:.2f} Hz.")
+        if not (0.0 < notch_freq < nyq):
+            raise ValueError(f"Notch frequency must satisfy 0 < notch_freq < {nyq:.2f} Hz.")
 
-        low = max(0.001, l_freq / nyq)
-        high = min(0.999, h_freq / nyq)
-        b_band, a_band = scipy.signal.butter(3, [low, high], btype='bandpass')
+        print(f"[INFO] Filtering EEG: Bandpass [{l_freq}-{h_freq} Hz], Notch [{notch_freq} Hz]...")
+        raw_f64 = np.asarray(self.raw_data, dtype=np.float64)
+        if not np.all(np.isfinite(raw_f64)):
+            raw_f64 = np.nan_to_num(raw_f64, nan=0.0, posinf=0.0, neginf=0.0)
 
-        w0 = notch_freq / nyq
-        b_notch, a_notch = scipy.signal.iirnotch(w0, 30.0)
+        sos_band = scipy.signal.butter(3, [l_freq, h_freq], btype='bandpass', fs=self.sfreq, output='sos')
+        b_notch, a_notch = scipy.signal.iirnotch(notch_freq / nyq, 30.0)
 
-        # Vectorized filtering along axis=-1 (compiled SciPy C routine across all 64 channels)
-        s_bp = scipy.signal.filtfilt(b_band, a_band, self.raw_data, axis=-1)
-        self.filtered_data = scipy.signal.filtfilt(b_notch, a_notch, s_bp, axis=-1).astype(np.float32)
+        if raw_f64.shape[1] > 27:
+            s_bp = scipy.signal.sosfiltfilt(sos_band, raw_f64, axis=-1)
+            self.filtered_data = scipy.signal.filtfilt(b_notch, a_notch, s_bp, axis=-1).astype(np.float32)
+        else:
+            s_bp = scipy.signal.sosfilt(sos_band, raw_f64, axis=-1)
+            self.filtered_data = scipy.signal.lfilter(b_notch, a_notch, s_bp, axis=-1).astype(np.float32)
 
         self.base_filtered_data = self.filtered_data.copy()
         self._compute_gfp_envelope()
@@ -343,36 +330,48 @@ class EEGDataLoader:
         - IC1: Lateral anterior saccades (highest horizontal differential |F7 - F8|)
         - IC2: Temporal high-frequency EMG muscle activity
         """
-        print(f"[INFO] Running FastICA Spatial Decomposition ({n_components} components)...")
+        data = self.base_filtered_data if self.base_filtered_data is not None else self.raw_data
+        if data is None or data.shape[1] <= 1:
+            return
+        n_channels, n_samples = data.shape
+        n_comp = min(int(n_components), n_channels, n_samples)
+        if n_comp < 1:
+            return
+
+        print(f"[INFO] Running FastICA Spatial Decomposition ({n_comp} components)...")
         t0 = time.perf_counter()
 
-        data = self.base_filtered_data if self.base_filtered_data is not None else self.raw_data
-        n_channels, n_samples = data.shape
-        mean_X = np.mean(data, axis=1, keepdims=True)
-        Xc = data - mean_X
+        data_f64 = np.asarray(data, dtype=np.float64)
+        mean_X = np.mean(data_f64, axis=1, keepdims=True)
+        Xc = data_f64 - mean_X
 
         # Subsample if long for sub-second decomposition
         max_pts = min(n_samples, int(self.sfreq * 60))
-        step = max(1, n_samples // max_pts)
+        step = max(1, n_samples // max(1, max_pts))
         Xc_sub = Xc[:, ::step]
         n_sub = Xc_sub.shape[1]
+        if n_sub <= 1:
+            return
 
-        # 1. PCA Whitening
+        # 1. PCA Whitening (guard rank-deficient / flatline eigenvalues)
         cov = np.dot(Xc_sub, Xc_sub.T) / (n_sub - 1)
         d, E = np.linalg.eigh(cov)
-        idx = np.argsort(d)[::-1][:n_components]
-        d = np.maximum(d[idx], 1e-6)
+        idx = np.argsort(d)[::-1][:n_comp]
+        d_sel = d[idx]
+        d_max = float(np.max(d_sel)) if d_sel.size else 1.0
+        d_floor = max(1e-6, d_max * 1e-8)
+        d_safe = np.maximum(d_sel, d_floor)
         E = E[:, idx]
 
-        K = np.dot(np.diag(1.0 / np.sqrt(d)), E.T)
+        K = np.dot(np.diag(1.0 / np.sqrt(d_safe)), E.T)
         Z = np.dot(K, Xc_sub)
 
-        # 2. FastICA Fixed-Point Iteration (Hyvärinen 1999)
-        W = np.zeros((n_components, n_components), dtype=np.float32)
-        np.random.seed(42)
-        for j in range(n_components):
-            w = np.random.randn(n_components)
-            w /= np.linalg.norm(w)
+        # 2. FastICA Fixed-Point Iteration (Hyvärinen 1999) in float64
+        W = np.zeros((n_comp, n_comp), dtype=np.float64)
+        rng = np.random.default_rng(42)
+        for j in range(n_comp):
+            w = rng.standard_normal(n_comp)
+            w /= (np.linalg.norm(w) + 1e-12)
             for it in range(40):
                 w_old = w.copy()
                 u = np.dot(w, Z)
@@ -381,7 +380,7 @@ class EEGDataLoader:
                 if j > 0:
                     w1 -= np.dot(W[:j, :].T, np.dot(W[:j, :], w1))
                 w1_norm = np.linalg.norm(w1)
-                if w1_norm > 1e-8:
+                if w1_norm > 1e-10:
                     w = w1 / w1_norm
                 if abs(abs(np.dot(w, w_old)) - 1.0) < 1e-3:
                     break
@@ -391,25 +390,26 @@ class EEGDataLoader:
         A_mix = np.linalg.pinv(W_unmix)
         S = np.dot(W_unmix, Xc)
 
-        # 3. Automated Component Classification & Ranking
-        # IC0: Frontal blink / vertical EOG (max absolute weight on Fp1, Fpz, Fp2)
-        frontal_scores = np.sum(np.abs(A_mix[:3, :]), axis=0)
+        # 3. Automated Component Classification & Ranking (handles n_comp < 3 safely)
+        order: List[int] = []
+        frontal_scores = np.sum(np.abs(A_mix[:min(3, n_channels), :]), axis=0)
         ic0_idx = int(np.argmax(frontal_scores))
+        order.append(ic0_idx)
 
-        # IC1: Horizontal saccades (max difference between F7 [index 8] and F8 [index 16])
-        lat_scores = np.abs(A_mix[8, :] - A_mix[16, :])
-        lat_scores[ic0_idx] = -1.0
-        ic1_idx = int(np.argmax(lat_scores))
+        if n_comp >= 2 and n_channels > 16:
+            lat_scores = np.abs(A_mix[8, :] - A_mix[16, :])
+            for used in order:
+                lat_scores[used] = -1.0
+            order.append(int(np.argmax(lat_scores)))
 
-        # IC2: High-frequency temporal muscle EMG (T7, T8, T9, T10: indices 26, 34, 35, 36)
-        temp_indices = [26, 34, 35, 36]
-        temp_scores = np.sum(np.abs(A_mix[temp_indices, :]), axis=0)
-        temp_scores[ic0_idx] = -1.0
-        temp_scores[ic1_idx] = -1.0
-        ic2_idx = int(np.argmax(temp_scores))
+        if n_comp >= 3 and n_channels > 36:
+            temp_indices = [26, 34, 35, 36]
+            temp_scores = np.sum(np.abs(A_mix[temp_indices, :]), axis=0)
+            for used in order:
+                temp_scores[used] = -1.0
+            order.append(int(np.argmax(temp_scores)))
 
-        # Re-order components so IC0, IC1, IC2 are first
-        order = [ic0_idx, ic1_idx, ic2_idx] + [i for i in range(n_components) if i not in (ic0_idx, ic1_idx, ic2_idx)]
+        order.extend(i for i in range(n_comp) if i not in order)
         self.ica_mixing = A_mix[:, order].astype(np.float32)
         self.ica_unmixing = W_unmix[order, :].astype(np.float32)
         self.ica_sources = S[order, :].astype(np.float32)
@@ -422,13 +422,14 @@ class EEGDataLoader:
 
     def apply_ica_rejection(self, preset: str = "Ocular / Blinks (IC0)"):
         """
-        Reconstructs EEG with rejected artifact ICs removed:
-        - 'Ocular / Blinks (IC0)': Reconstructs without IC0.
-        - 'Ocular + Saccades (IC0, IC1)': Reconstructs without IC0 and IC1.
-        - 'Aggressive EOG + EMG (IC0, IC1, IC2)': Reconstructs without IC0, IC1, IC2.
+        Subtracts only the rejected artifact subspace from full-rank EEG so all
+        non-artifact PCA dimensions remain intact:
+        - 'Ocular / Blinks (IC0)': Removes IC0.
+        - 'Ocular + Saccades (IC0, IC1)': Removes IC0 and IC1.
+        - 'Aggressive EOG + EMG (IC0, IC1, IC2)': Removes IC0, IC1, IC2.
         """
         self.ica_preset = preset
-        if self.ica_sources is None or self.ica_mixing is None:
+        if self.ica_sources is None or self.ica_mixing is None or self.ica_unmixing is None:
             return
 
         if preset == "Ocular / Blinks (IC0)":
@@ -440,22 +441,21 @@ class EEGDataLoader:
         else:
             reject_indices = [0]
 
-        A_clean = self.ica_mixing.copy()
-        for idx in reject_indices:
-            if idx < A_clean.shape[1]:
-                A_clean[:, idx] = 0.0
+        valid_rej = [idx for idx in reject_indices if idx < self.ica_mixing.shape[1]]
+        data = self.base_filtered_data if self.base_filtered_data is not None else self.raw_data
+        if data is None:
+            return
 
-        # Closed-loop spatial projection operator: P = A_clean @ W (64x64 matrix)
-        if self.ica_unmixing is not None:
-            self.spatial_proj = np.dot(A_clean, self.ica_unmixing).astype(np.float32)
-
-        S_clean = self.ica_sources.copy()
-        for idx in reject_indices:
-            if idx < S_clean.shape[0]:
-                S_clean[idx, :] = 0.0
-
-        # Reconstruct cleaned 64-channel array
-        self.clean_data = (np.dot(self.ica_mixing, S_clean) + self.ica_mean).astype(np.float32)
+        if valid_rej:
+            A_rej = self.ica_mixing[:, valid_rej]
+            W_rej = self.ica_unmixing[valid_rej, :]
+            self.spatial_proj = (np.eye(data.shape[0], dtype=np.float32) - np.dot(A_rej, W_rej)).astype(np.float32)
+            Xc = data - self.ica_mean
+            artifact = np.dot(A_rej, self.ica_sources[valid_rej, :])
+            self.clean_data = (Xc - artifact + self.ica_mean).astype(np.float32)
+        else:
+            self.spatial_proj = np.eye(data.shape[0], dtype=np.float32)
+            self.clean_data = data.copy()
 
         # Set active visualization buffer
         if self.ica_enabled:
@@ -467,13 +467,17 @@ class EEGDataLoader:
 
     def _compute_gfp_envelope(self):
         """Computes Global Field Power (GFP) envelope for mini-map timeline navigation."""
-        if self.filtered_data is None:
+        if self.filtered_data is None or self.n_samples <= 0:
+            self.gfp_envelope = None
             return
         mean_v = np.mean(self.filtered_data, axis=0)
         gfp = np.sqrt(np.mean((self.filtered_data - mean_v)**2, axis=0))
         target_pts = 1200
         step = max(1, self.n_samples // target_pts)
         gfp_sub = gfp[::step][:target_pts]
+        if gfp_sub.size == 0:
+            self.gfp_envelope = None
+            return
         denom = (np.max(gfp_sub) - np.min(gfp_sub)) + 1e-6
         self.gfp_envelope = ((gfp_sub - np.min(gfp_sub)) / denom) * 0.7 - 0.35
 
@@ -485,6 +489,7 @@ class EEGDataLoader:
 class PlaybackEngine(QObject):
     frame_changed = pyqtSignal(int, float)
     state_changed = pyqtSignal(bool)
+    buffer_reset = pyqtSignal()
 
     def __init__(self, data_loader: EEGDataLoader):
         super().__init__()
@@ -494,16 +499,18 @@ class PlaybackEngine(QObject):
         self.current_sample = 0
         self.ring_buffer = None  # Attached by AnalysisPanelWidget (EEGRingBuffer)
 
-        self.timer = QTimer()
+        self.timer = QTimer(self)
         self.timer.setInterval(30)  # ~33 FPS wall-clock ticker
         self.timer.timeout.connect(self._on_tick)
 
         self._last_tick_time = time.perf_counter()
+        self._sample_accum = 0.0
 
     def play(self):
         if not self.is_playing:
             self.is_playing = True
             self._last_tick_time = time.perf_counter()
+            self._sample_accum = 0.0
             self.timer.start()
             self.state_changed.emit(True)
 
@@ -520,12 +527,24 @@ class PlaybackEngine(QObject):
             self.play()
 
     def set_speed(self, speed: float):
-        self.playback_speed = max(0.05, min(1.0, speed))
+        self.playback_speed = max(0.05, min(1.0, float(speed)))
 
-    def seek_sample(self, sample_idx: int):
-        self.current_sample = max(0, min(self.data_loader.n_samples - 1, sample_idx))
+    def clear_stream_buffer(self):
+        """Clear attached BCI ring buffer and notify downstream display listeners."""
         if self.ring_buffer is not None:
             self.ring_buffer.clear()
+        self.buffer_reset.emit()
+
+    def seek_sample(self, sample_idx: int):
+        if self.data_loader.n_samples <= 0:
+            self.current_sample = 0
+            self._sample_accum = 0.0
+            self.clear_stream_buffer()
+            self.frame_changed.emit(0, 0.0)
+            return
+        self.current_sample = max(0, min(self.data_loader.n_samples - 1, int(sample_idx)))
+        self._sample_accum = 0.0
+        self.clear_stream_buffer()
         t_sec = self.current_sample / self.data_loader.sfreq
         self.frame_changed.emit(self.current_sample, t_sec)
 
@@ -551,21 +570,32 @@ class PlaybackEngine(QObject):
         self.seek_sample(self.current_sample - delta_samples)
 
     def _on_tick(self):
+        if self.data_loader.n_samples <= 0:
+            return
         now = time.perf_counter()
-        dt = now - self._last_tick_time
+        dt = max(0.0, now - self._last_tick_time)
         self._last_tick_time = now
 
         prev_sample = self.current_sample
-        delta_samples = dt * self.data_loader.sfreq * self.playback_speed
-        self.current_sample += int(round(delta_samples))
+        self._sample_accum += dt * self.data_loader.sfreq * self.playback_speed
+        step = int(self._sample_accum)
+        self._sample_accum -= step
+        if step == 0:
+            return
+        self.current_sample += step
 
         if self.current_sample >= self.data_loader.n_samples:
             self.current_sample = 0
-            if self.ring_buffer is not None:
-                self.ring_buffer.clear()
-        elif self.ring_buffer is not None and self.data_loader.filtered_data is not None:
+            self.clear_stream_buffer()
+        elif self.ring_buffer is not None and self.data_loader.raw_data is not None:
             if self.current_sample > prev_sample:
-                chunk = self.data_loader.filtered_data[:, prev_sample:self.current_sample]
+                # Stream causal raw EEG converted from µV -> Volts to match decoder training scale.
+                chunk = np.asarray(
+                    self.data_loader.raw_data[:, prev_sample:self.current_sample],
+                    dtype=np.float64,
+                ) * 1e-6
+                if not np.all(np.isfinite(chunk)):
+                    chunk = np.nan_to_num(chunk, nan=0.0, posinf=0.0, neginf=0.0)
                 self.ring_buffer.push(chunk)
 
         t_sec = self.current_sample / self.data_loader.sfreq

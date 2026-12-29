@@ -1,19 +1,29 @@
-﻿name: neuromap
+name: neuromap
 channels:
   - conda-forge
 dependencies:
-  - pyqtgraph
   - python=3.11
-  - mne
-  - matplotlib
-  - jupyter
   - numpy
+  - scipy
+  - scikit-learn
+  - joblib
+  - mne
+  - pyqt=5
+  - pyqtgraph
   - pyvista
-  - pyqt
   - pyvistaqt
-prefix: C:\Users\jacob\miniforge3\envs\neuromap
+  - trimesh
+  - matplotlib
+  - pytest
+  - psutil
+  - jupyter
+  - pip
+  - pip:
+      - -e .
 
-# On first startup run the following lines in terminal to install libraries and setup environment
-# conda create -n neuromap python=3.11 -y
+# Optional live-streaming hardware dependencies:
+# pip install brainflow pylsl
+#
+# First-time setup:
+# conda env create -f environment.yml
 # conda activate neuromap
-# conda install -c conda-forge pyqt=5 pyqtgraph numpy scipy mne pyvista pyvistaqt trimesh -y

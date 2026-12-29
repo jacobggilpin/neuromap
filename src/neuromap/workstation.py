@@ -7,76 +7,57 @@ Components:
   with EMA-smoothed bipolar confidence gauge and optional 3D C3/C4 ERD feedback hook.
 """
 
-import sys
+from __future__ import annotations
+
+import math
 from pathlib import Path
 from typing import Optional
 
 from PyQt5.QtCore import Qt, QThread, QMetaObject
-from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame
-)
+from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame
 
-# ==============================================================================
-# AUTOMATIC PATH BOOTSTRAP (Supports root execution, src/neuromap layout & VS Code)
-# ==============================================================================
-_root = Path(__file__).resolve().parent
-for _cand in [
-    _root / 'src' / 'neuromap',
-    _root / 'src',
-    _root,
-    _root.parent / 'src' / 'neuromap',
-    _root.parent / 'src',
-    _root.parent,
-]:
-    _cand_str = str(_cand)
-    if _cand.is_dir() and _cand_str not in sys.path:
-        sys.path.insert(0, _cand_str)
+from .bci_worker import EEGRingBuffer, BCIDecoderWorker
+from .ui_components import MotorImageryConfidenceWidget
 
-try:
-    from neuromap.bci_worker import EEGRingBuffer, BCIDecoderWorker
-    from neuromap.ui_components import MotorImageryConfidenceWidget
-except (ImportError, ModuleNotFoundError):
-    from bci_worker import EEGRingBuffer, BCIDecoderWorker
-    from ui_components import MotorImageryConfidenceWidget
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_DEFAULT_MODEL_PATH = _REPO_ROOT / "models" / "mi_csp_lda.joblib"
 
-
-# ==============================================================================
-# ANALYSIS WORKSTATION PANEL (TOP-LEFT SECTION - REAL-TIME MI BCI DECODER)
-# ==============================================================================
 
 class AnalysisPanelWidget(QWidget):
     """
     Analysis Workstation Panel (Top-Left Section):
-    Hosts the Phase 2 EEGRingBuffer + BCIDecoderWorker QThread, displays the
-    Phase 3 MotorImageryConfidenceWidget (bipolar C4/C3 EMA-smoothed gauge),
+    Hosts the EEGRingBuffer + BCIDecoderWorker QThread, displays the
+    MotorImageryConfidenceWidget (bipolar C4/C3 EMA-smoothed gauge),
     and optionally forwards predictions to TopomapContainerWidget for 3D ERD highlighting.
     """
+
     def __init__(
         self,
         engine=None,
         topomap_container=None,
-        model_path: str | Path = "models/mi_csp_lda.joblib",
+        model_path: str | Path = _DEFAULT_MODEL_PATH,
         sfreq: float = 160.0,
         hop_ms: int = 100,
         ema_alpha: float = 0.35,
         parent=None,
     ):
         super().__init__(parent)
-        self.engine = engine
+        self.engine = None
         self.topomap_container = topomap_container
         self._model_path = Path(model_path)
-        self._sfreq = sfreq
-        self._hop_ms = hop_ms
-        self._ema_alpha = ema_alpha
+        self._sfreq = float(sfreq)
+        self._hop_ms = int(hop_ms)
+        self._ema_alpha = float(ema_alpha)
 
         self.bci_buffer = EEGRingBuffer(n_channels=64, window_samples=320)
         self.bci_thread: Optional[QThread] = None
         self.bci_worker: Optional[BCIDecoderWorker] = None
+        self._stream_epoch: int = 0
 
         self._init_ui()
 
-        if self.engine is not None:
-            self.attach_engine(self.engine)
+        if engine is not None:
+            self.attach_engine(engine)
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
@@ -124,15 +105,17 @@ class AnalysisPanelWidget(QWidget):
         )
         self.pred_lbl.setAlignment(Qt.AlignCenter)
 
-        # Phase 3: Centered Bipolar EMA-Smoothed Confidence Gauge
+        # Centered Bipolar EMA-Smoothed Confidence Gauge
         self.mi_widget = MotorImageryConfidenceWidget(
             ema_alpha=self._ema_alpha, parent=self
         )
+        self.mi_widget.setMinimumWidth(280)
         self.mi_widget.setMaximumWidth(360)
 
         self.metrics_lbl = QLabel("Confidence: --%  •  Latency: -- ms  •  10 Hz (2.0 s window)")
         self.metrics_lbl.setStyleSheet("color: #7A889B; font-size: 11px;")
         self.metrics_lbl.setAlignment(Qt.AlignCenter)
+        self.metrics_lbl.setWordWrap(True)
 
         c_layout.addWidget(self.pred_lbl)
         c_layout.addWidget(self.mi_widget, alignment=Qt.AlignCenter)
@@ -142,45 +125,94 @@ class AnalysisPanelWidget(QWidget):
 
     def attach_engine(self, engine) -> None:
         """Bind EEGRingBuffer to PlaybackEngine and start the decoder thread."""
+        if self.engine is not None and hasattr(self.engine, "buffer_reset"):
+            try:
+                self.engine.buffer_reset.disconnect(self.reset_display)
+            except TypeError:
+                pass
+
         self.engine = engine
         self.engine.ring_buffer = self.bci_buffer
+        if hasattr(self.engine, "buffer_reset"):
+            self.engine.buffer_reset.connect(self.reset_display)
         self.start_decoder()
 
     def attach_topomap(self, topomap_container) -> None:
         """Bind TopomapContainerWidget so live MI predictions drive 3D C3/C4 ERD."""
         self.topomap_container = topomap_container
 
+    def reset_display(self) -> None:
+        """Reset smoother, labels, and 3D ERD highlight after seek/loop/filter reset."""
+        self._stream_epoch += 1
+        self.mi_widget.reset()
+        self.pred_lbl.setText("WAITING FOR STREAM")
+        self.pred_lbl.setStyleSheet(
+            "color: #E2E8F0; font-size: 18px; font-weight: 800; letter-spacing: 2px;"
+        )
+        self.metrics_lbl.setText("Confidence: --%  •  Latency: -- ms  •  10 Hz (2.0 s window)")
+        if self.topomap_container is not None:
+            self.topomap_container.reset_erd()
+
     def start_decoder(self) -> None:
         """Launch BCIDecoderWorker on a dedicated QThread."""
         if self.bci_thread is not None and self.bci_thread.isRunning():
             return
 
-        self.bci_thread = QThread(self)
-        self.bci_worker = BCIDecoderWorker(
+        thread = QThread(self)
+        worker = BCIDecoderWorker(
             ring_buffer=self.bci_buffer,
             model_path=self._model_path,
             sfreq=self._sfreq,
             hop_ms=self._hop_ms,
         )
-        self.bci_worker.moveToThread(self.bci_thread)
+        worker.moveToThread(thread)
 
-        self.bci_thread.started.connect(self.bci_worker.start)
-        self.bci_worker.prediction_ready.connect(self._on_bci_prediction)
-        self.bci_worker.error_occurred.connect(self._on_bci_error)
+        thread.started.connect(worker.start)
+        worker.prediction_ready.connect(self._on_bci_prediction, Qt.QueuedConnection)
+        worker.error_occurred.connect(self._on_bci_error, Qt.QueuedConnection)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+
+        self.bci_thread = thread
+        self.bci_worker = worker
 
         self.status_lbl.setText("BCI Decoder • Running (10 Hz)")
         self.status_lbl.setStyleSheet("color: #00E5FF; font-size: 10px;")
-        self.bci_thread.start()
+        thread.start()
 
     def stop_decoder(self) -> None:
-        """Cleanly stop the worker timer and shut down the QThread."""
-        if self.bci_worker is not None and self.bci_thread is not None:
-            if self.bci_thread.isRunning():
-                QMetaObject.invokeMethod(
-                    self.bci_worker, "stop", Qt.BlockingQueuedConnection
-                )
-                self.bci_thread.quit()
-                self.bci_thread.wait(2000)
+        """Cleanly stop the worker timer and shut down the QThread without leaks or races."""
+        worker = self.bci_worker
+        thread = self.bci_thread
+
+        if worker is not None:
+            worker.request_stop()
+            try:
+                worker.prediction_ready.disconnect(self._on_bci_prediction)
+            except TypeError:
+                pass
+            try:
+                worker.error_occurred.disconnect(self._on_bci_error)
+            except TypeError:
+                pass
+
+        if thread is not None:
+            if worker is not None:
+                try:
+                    thread.started.disconnect(worker.start)
+                except TypeError:
+                    pass
+            if thread.isRunning():
+                if worker is not None:
+                    QMetaObject.invokeMethod(worker, "stop", Qt.QueuedConnection)
+                thread.quit()
+                if not thread.wait(2000):
+                    print("[WARN] BCI decoder thread did not stop within 2000 ms; forcing terminate.")
+                    thread.terminate()
+                    thread.wait(1000)
+
+        self.bci_worker = None
+        self.bci_thread = None
 
         self.mi_widget.reset()
         if self.topomap_container is not None:
@@ -190,26 +222,40 @@ class AnalysisPanelWidget(QWidget):
         self.status_lbl.setStyleSheet("color: #7A889B; font-size: 10px;")
 
     def _on_bci_prediction(self, label: str, confidence: float, latency_ms: float) -> None:
-        color = "#38BDF8" if label == "Left Fist" else "#F59E0B"
+        if not self.bci_buffer.is_ready:
+            return
+        if not (math.isfinite(confidence) and math.isfinite(latency_ms)):
+            return
+
+        conf = max(0.0, min(1.0, float(confidence)))
+        if label == "Left Fist":
+            color = "#38BDF8"
+        elif label == "Right Fist":
+            color = "#F59E0B"
+        else:
+            color = "#7A889B"
 
         self.pred_lbl.setText(label.upper())
         self.pred_lbl.setStyleSheet(
             f"color: {color}; font-size: 18px; font-weight: 800; letter-spacing: 2px;"
         )
-        self.mi_widget.update_prediction(label, confidence, latency_ms)
+        self.mi_widget.update_prediction(label, conf, latency_ms)
         self.metrics_lbl.setText(
-            f"Confidence: {confidence * 100:.1f}%  •  Latency: {latency_ms:.2f} ms  •  10 Hz"
+            f"Confidence: {conf * 100:.1f}%  •  Latency: {latency_ms:.2f} ms  •  10 Hz"
         )
 
         if self.topomap_container is not None:
-            self.topomap_container.update_erd(label, confidence)
+            self.topomap_container.update_erd(label, conf)
 
     def _on_bci_error(self, message: str) -> None:
         self.status_lbl.setText("BCI Decoder • Error")
         self.status_lbl.setStyleSheet("color: #FF6B6B; font-size: 10px;")
         self.pred_lbl.setText("DECODER ERROR")
+        self.pred_lbl.setStyleSheet(
+            "color: #FF6B6B; font-size: 18px; font-weight: 800; letter-spacing: 2px;"
+        )
         self.metrics_lbl.setText(message)
-        self.mi_widget.reset()
+        self.mi_widget.set_error(message)
         if self.topomap_container is not None:
             self.topomap_container.reset_erd()
 

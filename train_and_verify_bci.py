@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -13,7 +14,7 @@ if str(SRC_DIR) not in sys.path:
 from PyQt5.QtCore import QCoreApplication, QMetaObject, Qt, QThread, QTimer
 
 from neuromap.bci_worker import BCIDecoderWorker, EEGRingBuffer
-from neuromap.decoder import MotorImageryDecoder, load_eegmmidb_subject
+from neuromap.decoder import LABELS, MotorImageryDecoder, load_eegmmidb_subject
 
 MODEL_PATH = ROOT_DIR / "models" / "mi_csp_lda.joblib"
 
@@ -36,10 +37,12 @@ def train_and_save() -> tuple[Path, object]:
 
 def verify_worker_pipeline(model_path: Path, raw) -> int:
     print("[2/2] Verifying EEGRingBuffer + BCIDecoderWorker on QThread...")
-    app = QCoreApplication(sys.argv)
+    app = QCoreApplication.instance() or QCoreApplication(sys.argv)
 
-    ring_buffer = EEGRingBuffer(n_channels=64, window_samples=320)
-    sample_window = raw.get_data(picks="eeg", start=160, stop=480)
+    sfreq = float(raw.info["sfreq"])
+    window_samples = max(1, int(round(2.0 * sfreq)))
+    ring_buffer = EEGRingBuffer(n_channels=64, window_samples=window_samples)
+    sample_window = raw.get_data(picks="eeg", start=160, stop=160 + window_samples)
     ring_buffer.push(sample_window)
     assert ring_buffer.is_ready, "Ring buffer failed to reach ready state."
 
@@ -47,21 +50,42 @@ def verify_worker_pipeline(model_path: Path, raw) -> int:
     worker = BCIDecoderWorker(
         ring_buffer=ring_buffer,
         model_path=model_path,
-        sfreq=float(raw.info["sfreq"]),
+        sfreq=sfreq,
         hop_ms=50,
     )
     worker.moveToThread(thread)
 
-    exit_code = {"value": 1}
+    state = {"code": 1, "done": False}
+    timeout_timer = QTimer()
+    timeout_timer.setSingleShot(True)
 
     def shutdown(code: int) -> None:
-        exit_code["value"] = code
-        QMetaObject.invokeMethod(worker, "stop", Qt.BlockingQueuedConnection)
-        thread.quit()
-        thread.wait(2000)
+        if state["done"]:
+            return
+        state["done"] = True
+        state["code"] = code
+        timeout_timer.stop()
+        worker.request_stop()
+        if thread.isRunning():
+            QMetaObject.invokeMethod(worker, "stop", Qt.QueuedConnection)
+            thread.quit()
+            if not thread.wait(3000):
+                print("      WARN -> Worker thread did not exit in 3000 ms.", file=sys.stderr)
+                thread.terminate()
+                thread.wait(1000)
         app.exit(code)
 
     def on_prediction(label: str, confidence: float, latency_ms: float) -> None:
+        valid = (
+            label in LABELS.values()
+            and math.isfinite(confidence)
+            and 0.0 <= confidence <= 1.0
+            and math.isfinite(latency_ms)
+            and latency_ms >= 0.0
+        )
+        if not valid:
+            on_error(f"Invalid prediction payload: {(label, confidence, latency_ms)}")
+            return
         print(
             f"      PASS -> Prediction: {label} ({confidence * 100:.1f}%) | "
             f"Latency: {latency_ms:.3f} ms"
@@ -73,19 +97,25 @@ def verify_worker_pipeline(model_path: Path, raw) -> int:
         shutdown(1)
 
     thread.started.connect(worker.start)
-    worker.prediction_ready.connect(on_prediction)
-    worker.error_occurred.connect(on_error)
+    worker.prediction_ready.connect(on_prediction, Qt.QueuedConnection)
+    worker.error_occurred.connect(on_error, Qt.QueuedConnection)
+    thread.finished.connect(worker.deleteLater)
 
-    QTimer.singleShot(5000, lambda: on_error("Timed out waiting for prediction_ready."))
+    timeout_timer.timeout.connect(lambda: on_error("Timed out waiting for prediction_ready."))
+    timeout_timer.start(5000)
 
     thread.start()
     app.exec_()
-    return exit_code["value"]
+    return state["code"]
 
 
 def main() -> int:
-    model_path, raw = train_and_save()
-    return verify_worker_pipeline(model_path, raw)
+    try:
+        model_path, raw = train_and_save()
+        return verify_worker_pipeline(model_path, raw)
+    except Exception as exc:
+        print(f"      FAIL -> {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

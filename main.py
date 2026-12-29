@@ -3,7 +3,7 @@ neuromap - Professional Closed-Loop EEG Visualization Dashboard (Phase 4.03)
 Targeted for 1920x1200 Display | High-DPI | Dark Modern Theme
 
 Architecture:
-- Top-Left: Analysis Workstation Panel (Clean placeholder for Phase 5 modules)
+- Top-Left: Analysis Workstation Panel (Real-Time Motor Imagery BCI Decoder)
 - Top-Right: Dual Topomap Container with Mode Toggle [2D Topomap] | [3D Brain]
 - Middle/Bottom: Cascading Raw Waveforms
 - Bottom Dock: Spotify Playback Bar with Mini-Map
@@ -11,12 +11,10 @@ Architecture:
 - Dynamic FastICA Artifact Removal Integration
 """
 
-import sys
-import os
 import csv
-from typing import List, Set
-
-import numpy as np
+import sys
+from pathlib import Path
+from typing import Set
 
 # PyQt5 GUI Framework - Note: QKeySequence is in QtGui!
 from PyQt5.QtCore import Qt
@@ -31,40 +29,16 @@ import pyqtgraph as pg
 # to prevent fatal OpenGL context collisions (0xC0000005) between QOpenGLWidget and VTK.
 pg.setConfigOptions(useOpenGL=False, antialias=True)
 
-# ==============================================================================
-# AUTOMATIC PATH BOOTSTRAP (Supports root execution, src/neuromap layout & VS Code)
-# ==============================================================================
-import sys
-from pathlib import Path
-_root = Path(__file__).resolve().parent
-for _cand in [
-    _root / 'src' / 'neuromap',
-    _root / 'src',
-    _root,
-    _root.parent / 'src' / 'neuromap',
-    _root.parent / 'src',
-    _root.parent,
-]:
-    _cand_str = str(_cand)
-    if _cand.is_dir() and _cand_str not in sys.path:
-        sys.path.insert(0, _cand_str)
+_src = Path(__file__).resolve().parent / "src"
+if _src.is_dir() and str(_src) not in sys.path:
+    sys.path.insert(0, str(_src))
 
-try:
-    from neuromap.config import STANDARD_64_CHANNELS
-    from neuromap.engine import EEGDataLoader, PlaybackEngine
-    from neuromap.workstation import AnalysisPanelWidget
-    from neuromap.viewports import TopomapContainerWidget
-    from neuromap.ui_components import (
-        WaveformsWidget, SpotifyPlaybackBar, HeaderWidget, ControlSidebarWidget
-    )
-except (ImportError, ModuleNotFoundError):
-    from config import STANDARD_64_CHANNELS
-    from engine import EEGDataLoader, PlaybackEngine
-    from workstation import AnalysisPanelWidget
-    from viewports import TopomapContainerWidget
-    from ui_components import (
-        WaveformsWidget, SpotifyPlaybackBar, HeaderWidget, ControlSidebarWidget
-    )
+from neuromap.engine import EEGDataLoader, PlaybackEngine
+from neuromap.workstation import AnalysisPanelWidget
+from neuromap.viewports import TopomapContainerWidget
+from neuromap.ui_components import (
+    WaveformsWidget, SpotifyPlaybackBar, HeaderWidget, ControlSidebarWidget
+)
 
 # ==============================================================================
 # MAIN APPLICATION WINDOW
@@ -121,13 +95,14 @@ class NeuromapMainWindow(QMainWindow):
         self.top_splitter = QSplitter(Qt.Horizontal)
         self.top_splitter.setHandleWidth(4)
 
-        # Top-Left: Analysis Workstation Panel (Swapped to Left)
-        self.analysis_panel = AnalysisPanelWidget(self)
+        # Top-Left: Analysis Workstation Panel (Real-Time MI BCI Decoder)
+        self.analysis_panel = AnalysisPanelWidget(engine=self.engine, parent=self)
         self.top_splitter.addWidget(self.analysis_panel)
 
         # Top-Right: Toggleable Topomap Container (Swapped to Right)
         self.topomap_container = TopomapContainerWidget(self.data_loader, self)
         self.top_splitter.addWidget(self.topomap_container)
+        self.analysis_panel.attach_topomap(self.topomap_container)
 
         self.top_splitter.setSizes([960, 960])
         self.main_splitter.addWidget(self.top_splitter)
@@ -322,11 +297,20 @@ class NeuromapMainWindow(QMainWindow):
         # Update Status Bar
         self.status_label.setText(f"Status: {len(selected_list)} of 64 channels selected ({', '.join(selected_list[:6]) if selected_list else 'None'})")
 
+    def on_filters_applied(self):
+        self.engine.clear_stream_buffer()
+        self.playback_bar.timeline.refresh_minimap()
+        cur_samp = self.engine.current_sample
+        cur_t = cur_samp / self.data_loader.sfreq
+        self._on_frame_update(cur_samp, cur_t)
+        self.status_label.setText("Status: DSP filters updated")
+
     def _on_toggle_ica(self, checked: bool):
         self.data_loader.ica_enabled = checked
         self.data_loader.apply_ica_rejection(self.sidebar.combo_ica_preset.currentText())
+        self.engine.clear_stream_buffer()
         self.playback_bar.timeline.refresh_minimap()
-        
+
         # Immediate frame refresh across views
         cur_samp = self.engine.current_sample
         cur_t = cur_samp / self.data_loader.sfreq
@@ -338,6 +322,7 @@ class NeuromapMainWindow(QMainWindow):
 
     def _on_ica_preset_changed(self, preset: str):
         self.data_loader.apply_ica_rejection(preset)
+        self.engine.clear_stream_buffer()
         self.playback_bar.timeline.refresh_minimap()
 
         cur_samp = self.engine.current_sample
@@ -350,8 +335,8 @@ class NeuromapMainWindow(QMainWindow):
 
     def _on_recompute_ica(self):
         self.status_label.setText("Status: Re-computing FastICA Spatial Filter...")
-        QApplication.processEvents()
         self.data_loader.decompose_fastica()
+        self.engine.clear_stream_buffer()
         self.playback_bar.timeline.refresh_minimap()
 
         cur_samp = self.engine.current_sample
@@ -363,15 +348,22 @@ class NeuromapMainWindow(QMainWindow):
 
     def _on_gain_changed(self, val: int):
         self.waveforms_widget.gain = float(val) / 10.0
+        if not self.engine.is_playing:
+            self.waveforms_widget.update_frame(self.engine.current_sample)
 
     def _on_window_changed(self, val: int):
         self.waveforms_widget.update_window(float(val))
+        if not self.engine.is_playing:
+            self.waveforms_widget.update_frame(self.engine.current_sample)
 
     def _on_topo_scale_changed(self, val: int):
         v = float(val)
         self.topomap_container.widget_2d.set_v_scale(v)
         if self.topomap_container.widget_3d is not None:
             self.topomap_container.widget_3d.set_clim(v)
+        if not self.engine.is_playing:
+            cur_samp = self.engine.current_sample
+            self._on_frame_update(cur_samp, cur_samp / self.data_loader.sfreq)
 
     def _toggle_fullscreen(self):
         if self.isFullScreen():
@@ -383,15 +375,25 @@ class NeuromapMainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Export Filtered EEG", "filtered_eeg_export.csv", "CSV Files (*.csv)")
         if path:
             self.status_label.setText("Exporting filtered dataset to CSV...")
-            QApplication.processEvents()
-            with open(path, 'w', newline='', encoding='utf-8') as f:
-                writer = csv.writer(f)
-                writer.writerow(["Sample_Index", "Time_Sec"] + self.data_loader.channel_names)
-                for i in range(min(5000, self.data_loader.n_samples)):
-                    t_val = i / self.data_loader.sfreq
-                    row = [i, f"{t_val:.4f}"] + [f"{self.data_loader.filtered_data[c, i]:.2f}" for c in range(64)]
-                    writer.writerow(row)
-            self.status_label.setText(f"Status: Export completed to {path}")
+            try:
+                n_ch = self.data_loader.n_channels
+                with open(path, 'w', newline='', encoding='utf-8') as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["Sample_Index", "Time_Sec"] + self.data_loader.channel_names)
+                    for i in range(min(5000, self.data_loader.n_samples)):
+                        t_val = i / self.data_loader.sfreq
+                        row = [i, f"{t_val:.4f}"] + [f"{self.data_loader.filtered_data[c, i]:.2f}" for c in range(n_ch)]
+                        writer.writerow(row)
+                self.status_label.setText(f"Status: Export completed to {path}")
+            except OSError as exc:
+                self.status_label.setText(f"Status: Export failed ({exc})")
+
+    def closeEvent(self, event):
+        self.engine.pause()
+        self.analysis_panel.stop_decoder()
+        if self.topomap_container.widget_3d is not None:
+            self.topomap_container.widget_3d.close_viewport()
+        super().closeEvent(event)
 
 
 # ==============================================================================

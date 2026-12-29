@@ -26,41 +26,21 @@ from PyQt5.QtWidgets import (
 )
 import pyqtgraph as pg
 
+from pathlib import Path
+
 try:
     import pyvista as pv
     from pyvistaqt import QtInteractor
     PYVISTA_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError, RuntimeError):
     PYVISTA_AVAILABLE = False
 
-# ==============================================================================
-# AUTOMATIC PATH BOOTSTRAP (Supports root execution, src/neuromap layout & VS Code)
-# ==============================================================================
-import sys
-from pathlib import Path
-_root = Path(__file__).resolve().parent
-for _cand in [
-    _root / 'src' / 'neuromap',
-    _root / 'src',
-    _root,
-    _root.parent / 'src' / 'neuromap',
-    _root.parent / 'src',
-    _root.parent,
-]:
-    _cand_str = str(_cand)
-    if _cand.is_dir() and _cand_str not in sys.path:
-        sys.path.insert(0, _cand_str)
+from .config import (
+    STANDARD_64_CHANNELS, MONTAGE_2D_COORDS, UNIFIED_LUT_256, PYVISTA_CMAP
+)
+from .engine import EEGDataLoader
 
-try:
-    from neuromap.config import (
-        STANDARD_64_CHANNELS, MONTAGE_2D_COORDS, UNIFIED_LUT_256, PYVISTA_CMAP
-    )
-    from neuromap.engine import EEGDataLoader
-except (ImportError, ModuleNotFoundError):
-    from config import (
-        STANDARD_64_CHANNELS, MONTAGE_2D_COORDS, UNIFIED_LUT_256, PYVISTA_CMAP
-    )
-    from engine import EEGDataLoader
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # ==============================================================================
 # PHASE 4.02: 2D SCALP TOPOMAP WITH VOLTAGE COLORBAR & SMOOTH INTERPOLATION
@@ -335,7 +315,10 @@ class CorticalERDHighlighter:
 
     def update_erd(self, label: str, confidence: float) -> None:
         """Modulate contralateral C3/C4 actor opacity proportional to MI confidence."""
-        strength = max(0.0, min(1.0, (confidence - 0.5) * 2.0))
+        if not math.isfinite(confidence):
+            self.reset()
+            return
+        strength = max(0.0, min(1.0, (float(confidence) - 0.5) * 2.0))
         active_opacity = self._base_opacity + strength * (
             self._max_opacity - self._base_opacity
         )
@@ -357,6 +340,16 @@ class CorticalERDHighlighter:
         self._c4_actor.prop.opacity = self._base_opacity
         self._plotter.render()
 
+    def cleanup(self) -> None:
+        for actor in (self._c3_actor, self._c4_actor):
+            if actor is not None:
+                try:
+                    self._plotter.remove_actor(actor, render=False)
+                except Exception:
+                    pass
+        self._c3_actor = None
+        self._c4_actor = None
+
 
 # ==============================================================================
 # PHASE 4: 3D CORTICAL TOPOMAP (COLD-STANDBY & RIGOROUS SURFACE PINNING)
@@ -371,7 +364,7 @@ class Brain3DWidget(QWidget):
       * Ellipsoid angular projection covering full frontal, temporal, parietal, and occipital lobes.
       * Strict bilateral symmetry (Z <-> -Z) for all 27 pairs.
       * Strict midline pinning (Z = 0.0) bridging the longitudinal fissure.
-      * Surface normal / radial outward offset (+0.055) ensuring spheres are pinned to the exterior.
+      * Surface normal / radial outward offset scaled to mesh bounds.
     - Cold-Standby Optimization:
       * Fully stops VTK rendering and IDW math when unselected or dissolved.
       * Disabling electrodes hides both base spheres and selection halos.
@@ -381,6 +374,7 @@ class Brain3DWidget(QWidget):
         super().__init__(parent)
         self.data_loader = data_loader
         self.is_active = False
+        self.plotter = None
 
         self.brain_mesh = None
         self.elec_mesh = None
@@ -390,6 +384,10 @@ class Brain3DWidget(QWidget):
         self.scalar_bar_actor = None
         self.erd_highlighter: Optional[CorticalERDHighlighter] = None
         self.pts_per_sphere = 1
+        self._mesh_scale = 1.0
+        self.elec_coord_dict: Dict[str, np.ndarray] = {}
+        self.valid_ch_names: List[str] = []
+        self.idw_3d_matrix: Optional[np.ndarray] = None
 
         self.show_heatmap = True
         self.show_electrodes = True
@@ -465,23 +463,34 @@ class Brain3DWidget(QWidget):
 
         # 3D Viewport
         if PYVISTA_AVAILABLE:
-            self.plotter = QtInteractor(self)
-            layout.addWidget(self.plotter)
-            self._load_and_prepare_mesh()
-            self._precompute_3d_idw()
-            self._build_3d_electrodes()
-            if "C3" in self.elec_coord_dict and "C4" in self.elec_coord_dict:
-                self.erd_highlighter = CorticalERDHighlighter(
-                    plotter=self.plotter,
-                    c3_pos=self.elec_coord_dict["C3"],
-                    c4_pos=self.elec_coord_dict["C4"],
-                )
-            self.reset_camera_view()
-        else:
-            lbl = QLabel("PyVista / PyVistaQt not available.\n3D Brain Viewport Disabled.")
-            lbl.setAlignment(Qt.AlignCenter)
-            lbl.setStyleSheet("color: #7A889B; font-size: 13px; background: #0E0F14;")
-            layout.addWidget(lbl)
+            try:
+                self.plotter = QtInteractor(self)
+                layout.addWidget(self.plotter)
+                self._load_and_prepare_mesh()
+                self._precompute_3d_idw()
+                self._build_3d_electrodes()
+                norm_map = {k.strip(".").upper(): k for k in self.elec_coord_dict}
+                c3_key = norm_map.get("C3")
+                c4_key = norm_map.get("C4")
+                if c3_key and c4_key:
+                    self.erd_highlighter = CorticalERDHighlighter(
+                        plotter=self.plotter,
+                        c3_pos=self.elec_coord_dict[c3_key],
+                        c4_pos=self.elec_coord_dict[c4_key],
+                        radius=0.16 * self._mesh_scale,
+                    )
+                else:
+                    print("[WARN] C3/C4 coordinates not found; CorticalERDHighlighter disabled.")
+                self.reset_camera_view()
+                return
+            except Exception as exc:
+                print(f"[WARN] Failed to initialize 3D viewport ({exc}). Disabling 3D view.")
+                self.close_viewport()
+
+        lbl = QLabel("PyVista / PyVistaQt OpenGL context not available.\n3D Brain Viewport Disabled.")
+        lbl.setAlignment(Qt.AlignCenter)
+        lbl.setStyleSheet("color: #7A889B; font-size: 13px; background: #0E0F14;")
+        layout.addWidget(lbl)
 
     def pause_engine(self):
         """Halts all VTK rendering and calculations when 3D is unselected or dissolved."""
@@ -491,6 +500,23 @@ class Brain3DWidget(QWidget):
         """Resumes 3D engine updates upon switching to 3D mode."""
         self.is_active = True
         self.reset_camera_view()
+
+    def close_viewport(self):
+        """Release VTK actors and close QtInteractor safely to prevent shutdown errors."""
+        self.is_active = False
+        if self.erd_highlighter is not None:
+            self.erd_highlighter.cleanup()
+            self.erd_highlighter = None
+        if self.plotter is not None:
+            try:
+                self.plotter.close()
+            except Exception:
+                pass
+            self.plotter = None
+
+    def closeEvent(self, event):
+        self.close_viewport()
+        super().closeEvent(event)
 
     def update_erd(self, label: str, confidence: float):
         """Update C3/C4 contralateral ERD highlight opacity (only renders when active)."""
@@ -503,13 +529,13 @@ class Brain3DWidget(QWidget):
 
     def _load_and_prepare_mesh(self):
         self.plotter.set_background('#0E0F14')
-        model_path = os.path.join("data", "human-brain.glb")
+        model_path = _REPO_ROOT / "data" / "human-brain.glb"
 
         raw_mesh = None
-        if os.path.exists(model_path):
+        if model_path.exists():
             try:
                 print(f"[INFO] Loading 3D model from {model_path}...")
-                raw_mesh = pv.read(model_path)
+                raw_mesh = pv.read(str(model_path))
                 if isinstance(raw_mesh, pv.MultiBlock):
                     raw_mesh = raw_mesh.combine()
                 if hasattr(raw_mesh, 'extract_surface'):
@@ -525,6 +551,15 @@ class Brain3DWidget(QWidget):
 
         center = raw_mesh.center
         raw_mesh.points -= center
+
+        bounds = raw_mesh.bounds
+        max_half_extent = max(
+            (bounds[1] - bounds[0]) / 2.0,
+            (bounds[3] - bounds[2]) / 2.0,
+            (bounds[5] - bounds[4]) / 2.0,
+            1e-6,
+        )
+        self._mesh_scale = max_half_extent / 1.85
 
         if hasattr(raw_mesh, 'n_points') and raw_mesh.n_points > 5000:
             target_red = max(0.2, min(0.85, 1.0 - (3500.0 / raw_mesh.n_points)))
@@ -564,6 +599,7 @@ class Brain3DWidget(QWidget):
         Lx = (bounds[1] - bounds[0]) / 2.0
         Ly = (bounds[3] - bounds[2]) / 2.0
         Lz = (bounds[5] - bounds[4]) / 2.0
+        surf_offset = 0.055 * self._mesh_scale
 
         mesh_pts = np.array(self.brain_mesh.points, dtype=np.float32)
 
@@ -613,8 +649,8 @@ class Brain3DWidget(QWidget):
             u_r = pos_r / (np.linalg.norm(pos_r) + 1e-6)
             u_l = pos_l / (np.linalg.norm(pos_l) + 1e-6)
 
-            self.elec_coord_dict[r_ch] = pos_r + u_r * 0.055
-            self.elec_coord_dict[l_ch] = pos_l + u_l * 0.055
+            self.elec_coord_dict[r_ch] = pos_r + u_r * surf_offset
+            self.elec_coord_dict[l_ch] = pos_l + u_l * surf_offset
 
         # 2. Place 10 Midline Channels bridging the longitudinal fissure
         for ch in MIDLINE:
@@ -629,10 +665,11 @@ class Brain3DWidget(QWidget):
 
             pt[2] = 0.0
             u = pt / (np.linalg.norm(pt) + 1e-6)
-            self.elec_coord_dict[ch] = pt + u * 0.055
+            self.elec_coord_dict[ch] = pt + u * surf_offset
 
         elec_pts = []
-        for ch in STANDARD_64_CHANNELS:
+        channel_order = self.data_loader.channel_names or STANDARD_64_CHANNELS
+        for ch in channel_order:
             if ch in self.elec_coord_dict:
                 elec_pts.append(self.elec_coord_dict[ch])
                 self.valid_ch_names.append(ch)
@@ -653,13 +690,13 @@ class Brain3DWidget(QWidget):
         cache.idw_3d_matrix = self.idw_3d_matrix
         cache.elec_coords_3d = self.elec_coord_dict
         cache.valid_ch_names_3d = self.valid_ch_names
-        print(f"[INFO] Precomputed 3D IDW Matrix: {self.idw_3d_matrix.shape} ({self.brain_mesh.n_points} vertices, 64 channels).")
+        print(f"[INFO] Precomputed 3D IDW Matrix: {self.idw_3d_matrix.shape} ({self.brain_mesh.n_points} vertices, {len(self.valid_ch_names)} channels).")
 
     def _build_3d_electrodes(self):
         coords = np.array([self.elec_coord_dict[ch] for ch in self.valid_ch_names], dtype=np.float32)
         cloud = pv.PolyData(coords)
 
-        sphere_geom = pv.Sphere(radius=0.055, theta_resolution=10, phi_resolution=10)
+        sphere_geom = pv.Sphere(radius=0.055 * self._mesh_scale, theta_resolution=10, phi_resolution=10)
         self.pts_per_sphere = sphere_geom.n_points
 
         self.elec_mesh = cloud.glyph(geom=sphere_geom, scale=False, orient=False)
@@ -680,20 +717,27 @@ class Brain3DWidget(QWidget):
         """Top-down superior view looking straight down (+Y down), frontal cortex (+X) up."""
         if not PYVISTA_AVAILABLE or self.plotter is None:
             return
-        self.plotter.camera_position = [(0.0, 5.6, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)]
+        dist = 5.6 * self._mesh_scale
+        self.plotter.camera_position = [(0.0, dist, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)]
         self.plotter.reset_camera_clipping_range()
         self.plotter.render()
 
     def update_voltage_frame(self, voltages_64: np.ndarray, v_scale: float = 50.0):
-        if not self.is_active or not PYVISTA_AVAILABLE or self.brain_mesh is None:
+        if not self.is_active or not PYVISTA_AVAILABLE or self.plotter is None or self.brain_mesh is None:
+            return
+        if not (self.show_heatmap or self.show_electrodes):
+            return
+        n_ch = len(self.valid_ch_names)
+        if len(voltages_64) < n_ch:
             return
 
+        vals = voltages_64[:n_ch]
         if self.show_heatmap and self.idw_3d_matrix is not None:
-            cortex_scalars = np.dot(self.idw_3d_matrix, voltages_64[:len(self.valid_ch_names)])
+            cortex_scalars = np.dot(self.idw_3d_matrix, vals)
             self.brain_mesh['voltage'] = cortex_scalars
 
         if self.show_electrodes and self.elec_mesh is not None:
-            expanded_v = np.repeat(voltages_64[:len(self.valid_ch_names)], self.pts_per_sphere)
+            expanded_v = np.repeat(vals, self.pts_per_sphere)
             self.elec_mesh['voltage'] = expanded_v
 
         self.plotter.render()
@@ -718,7 +762,7 @@ class Brain3DWidget(QWidget):
             return
 
         if self.highlight_actor is not None:
-            self.plotter.remove_actor(self.highlight_actor)
+            self.plotter.remove_actor(self.highlight_actor, render=False)
             self.highlight_actor = None
 
         if len(selected_set) > 0 and self.show_electrodes:
@@ -728,7 +772,7 @@ class Brain3DWidget(QWidget):
                     sel_pts.append(self.elec_coord_dict[ch])
             if len(sel_pts) > 0:
                 cloud = pv.PolyData(np.array(sel_pts, dtype=np.float32))
-                ring_geom = pv.Sphere(radius=0.08, theta_resolution=14, phi_resolution=14)
+                ring_geom = pv.Sphere(radius=0.08 * self._mesh_scale, theta_resolution=14, phi_resolution=14)
                 halo_mesh = cloud.glyph(geom=ring_geom, scale=False, orient=False)
                 self.highlight_actor = self.plotter.add_mesh(
                     halo_mesh,
@@ -776,7 +820,9 @@ class Brain3DWidget(QWidget):
                 interactive=False
             )
         else:
-            self.plotter.remove_scalar_bar()
+            if self.scalar_bar_actor is not None:
+                self.plotter.remove_scalar_bar("Voltage (µV)")
+                self.scalar_bar_actor = None
         if self.is_active:
             self.plotter.render()
 
@@ -895,7 +941,7 @@ class TopomapContainerWidget(QWidget):
         self.current_mode = mode
 
         if mode == "2D":
-            self.stack.setCurrentIndex(0)
+            self.stack.setCurrentWidget(self.widget_2d)
             self.title_lbl.setText("2D VOLTAGE TOPOMAP (64 CHANNELS)")
             self.btn_select_all.setVisible(True)
             self.btn_clear.setVisible(True)
@@ -906,11 +952,13 @@ class TopomapContainerWidget(QWidget):
                 print("[INFO] Cold-starting 3D Cortical Engine...")
                 self.widget_3d = Brain3DWidget(self.data_loader, self)
                 self.stack.removeWidget(self.placeholder_3d)
+                self.placeholder_3d.deleteLater()
+                self.placeholder_3d = None
                 self.stack.addWidget(self.widget_3d)
                 self.widget_3d.set_selected_channels(self.data_loader.channel_state.selected_channels)
                 self.widget_3d.set_clim(self.widget_2d.v_scale)
 
-            self.stack.setCurrentIndex(1)
+            self.stack.setCurrentWidget(self.widget_3d)
             self.title_lbl.setText("3D CORTICAL TOPOMAP (PHASE 4 ENGINE)")
             self.btn_select_all.setVisible(False)
             self.btn_clear.setVisible(False)

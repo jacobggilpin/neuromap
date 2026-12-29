@@ -5,16 +5,17 @@ Targeted for 1920x1200 Display | High-DPI | Dark Modern Theme
 Components:
 - WaveformsWidget: Cascading raw EEG scrolling traces for selected channels.
 - SpotifyTimelineWidget: Interactive timeline with continuous Global Field Power (GFP) envelope mini-map.
-- SpotifyPlaybackBar: Transport bar with step backward/forward (1s), NoFocus policy, and speeds [0.1x, 0.25x, 0.5x, 1.0x].
+- SpotifyPlaybackBar: Transport bar with step backward/forward (1 sample), NoFocus policy, and speeds [0.1x, 0.25x, 0.5x, 1.0x].
 - HeaderWidget: Branding, channel count, and CSV export.
 - ControlSidebarWidget: Collapsible panel (240px <-> 36px) with speed, gain, window, topomap limit, and FastICA controls.
 - MotorImageryConfidenceWidget: Centered bipolar confidence gauge (Left Fist / C4 vs. Right Fist / C3) with EMA smoothing.
 """
 
+import math
 from typing import Dict, List, Tuple, Optional, Set
 import numpy as np
 
-from PyQt5.QtCore import Qt, pyqtSignal, QPointF, QRectF
+from PyQt5.QtCore import Qt, pyqtSignal, QPointF, QRectF, QLineF
 from PyQt5.QtGui import QColor, QFont, QPen, QBrush, QPainter
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
@@ -22,34 +23,10 @@ from PyQt5.QtWidgets import (
 )
 import pyqtgraph as pg
 
-# ==============================================================================
-# AUTOMATIC PATH BOOTSTRAP (Supports root execution, src/neuromap layout & VS Code)
-# ==============================================================================
-import sys
-from pathlib import Path
-_root = Path(__file__).resolve().parent
-for _cand in [
-    _root / 'src' / 'neuromap',
-    _root / 'src',
-    _root,
-    _root.parent / 'src' / 'neuromap',
-    _root.parent / 'src',
-    _root.parent,
-]:
-    _cand_str = str(_cand)
-    if _cand.is_dir() and _cand_str not in sys.path:
-        sys.path.insert(0, _cand_str)
-
-try:
-    from neuromap.config import (
-        STANDARD_64_CHANNELS, EVENT_COLOR_MAP, StimulusEvent
-    )
-    from neuromap.engine import EEGDataLoader, PlaybackEngine
-except (ImportError, ModuleNotFoundError):
-    from config import (
-        STANDARD_64_CHANNELS, EVENT_COLOR_MAP, StimulusEvent
-    )
-    from engine import EEGDataLoader, PlaybackEngine
+from .config import (
+    STANDARD_64_CHANNELS, EVENT_COLOR_MAP, StimulusEvent
+)
+from .engine import EEGDataLoader, PlaybackEngine
 
 # ==============================================================================
 # CASCADING WAVEFORMS WIDGET (DISPLAYED IN MIDDLE/BOTTOM WORKSPACE)
@@ -933,9 +910,17 @@ class ControlSidebarWidget(QFrame):
             l_val = float(self.f_low.text())
             h_val = float(self.f_high.text())
             n_val = float(self.f_notch.text())
+            nyq = 0.5 * self.data_loader.sfreq
+            if not (0.0 < l_val < h_val < nyq):
+                raise ValueError(f"Bandpass must satisfy 0 < low < high < {nyq:.1f} Hz.")
+            if not (0.0 < n_val < nyq):
+                raise ValueError(f"Notch frequency must satisfy 0 < notch < {nyq:.1f} Hz.")
             self.data_loader.apply_dsp_filters(l_val, h_val, n_val)
-        except ValueError:
-            print("[WARN] Invalid DSP filter parameters entered.")
+            parent_win = self.window()
+            if hasattr(parent_win, "on_filters_applied"):
+                parent_win.on_filters_applied()
+        except ValueError as exc:
+            print(f"[WARN] Invalid DSP filter parameters entered: {exc}")
 
 
 # ==============================================================================
@@ -951,8 +936,13 @@ class _BipolarGaugeBar(QWidget):
         self.setMaximumHeight(26)
 
     def set_signed_score(self, score: float) -> None:
-        self._signed_score = max(-1.0, min(1.0, score))
-        self.update()
+        if not math.isfinite(score):
+            clamped = 0.0
+        else:
+            clamped = max(-1.0, min(1.0, float(score)))
+        if clamped != self._signed_score:
+            self._signed_score = clamped
+            self.update()
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -978,11 +968,11 @@ class _BipolarGaugeBar(QWidget):
                 color = QColor("#F59E0B")  # Amber -> Right Fist (C3 ERD)
             painter.setPen(Qt.NoPen)
             painter.setBrush(color)
-            painter.drawRoundedRect(fill_rect, 3.0, 3.0)
+            painter.drawRoundedRect(fill_rect, 2.0, 2.0)
 
-        # Center 50% chance marker
+        # Center 50% chance marker (QLineF preserves fractional DPI precision)
         painter.setPen(QPen(QColor("#9CA3AF"), 1.5))
-        painter.drawLine(int(mid_x), int(rect.top()), int(mid_x), int(rect.bottom()))
+        painter.drawLine(QLineF(mid_x, rect.top(), mid_x, rect.bottom()))
         painter.end()
 
 
@@ -990,7 +980,7 @@ class MotorImageryConfidenceWidget(QWidget):
     """Real-time Motor Imagery BCI status and EMA-smoothed bipolar confidence bar."""
     def __init__(self, ema_alpha: float = 0.35, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self._alpha = ema_alpha
+        self._alpha = float(ema_alpha)
         self._smoothed_score: float = 0.0
 
         self._title_label = QLabel("MI Decoder: Idle")
@@ -1029,19 +1019,41 @@ class MotorImageryConfidenceWidget(QWidget):
 
     def update_prediction(self, label: str, confidence: float, latency_ms: float) -> None:
         """Update gauge from BCIDecoderWorker.prediction_ready signal."""
+        if not (math.isfinite(confidence) and math.isfinite(latency_ms)):
+            self.reset()
+            return
+
+        conf = max(0.0, min(1.0, float(confidence)))
         # Map [0.5, 1.0] confidence to [0.0, 1.0] magnitude, signed by class
-        strength = max(0.0, min(1.0, (confidence - 0.5) * 2.0))
-        raw_signed = -strength if label == "Left Fist" else strength
+        strength = max(0.0, min(1.0, (conf - 0.5) * 2.0))
+        if label == "Left Fist":
+            raw_signed = -strength
+        elif label == "Right Fist":
+            raw_signed = strength
+        else:
+            raw_signed = 0.0
+
         self._smoothed_score = (
             self._alpha * raw_signed + (1.0 - self._alpha) * self._smoothed_score
         )
 
         self._gauge.set_signed_score(self._smoothed_score)
-        self._title_label.setText(f"MI Decoder: {label} ({confidence * 100:.1f}%)")
+        self._title_label.setStyleSheet("color: #E5E7EB;")
+        self._title_label.setText(f"MI Decoder: {label} ({conf * 100:.1f}%)")
         self._latency_label.setText(f"{latency_ms:.2f} ms")
+
+    def set_error(self, message: str = "Error") -> None:
+        self._smoothed_score = 0.0
+        self._gauge.set_signed_score(0.0)
+        self._title_label.setStyleSheet("color: #FF6B6B;")
+        self._title_label.setText("MI Decoder: Error")
+        self._latency_label.setText("-- ms")
+        self.setToolTip(message)
 
     def reset(self) -> None:
         self._smoothed_score = 0.0
         self._gauge.set_signed_score(0.0)
+        self._title_label.setStyleSheet("color: #E5E7EB;")
         self._title_label.setText("MI Decoder: Idle")
         self._latency_label.setText("-- ms")
+        self.setToolTip("")
