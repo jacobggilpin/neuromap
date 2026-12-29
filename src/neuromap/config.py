@@ -81,6 +81,7 @@ COLORMAP_COLORS_RGBA = np.array([
 ], dtype=np.float32)
 
 PYVISTA_CMAP = ['#1E88E5', '#00E5FF', '#12151C', '#FF6E40', '#E53935']
+ERD_ERS_CMAP = ['#1E3A8A', '#0EA5E9', '#12151C', '#F97316', '#DC2626']
 
 def generate_unified_lut_256() -> np.ndarray:
     lut = np.zeros((256, 4), dtype=np.uint8)
