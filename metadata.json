@@ -1,8 +1,0 @@
-{
-  "name": "Neuromap",
-  "description": "Real-time 3D EEG visualization, stateful DSP, signal-quality telemetry, AI filter recommendations, and closed-loop Motor Imagery / UniversalBrain BCI workstation.",
-  "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
-}
