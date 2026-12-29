@@ -305,9 +305,17 @@ class NeuromapMainWindow(QMainWindow):
         self._on_frame_update(cur_samp, cur_t)
         self.status_label.setText("Status: DSP filters updated")
 
+    def _sync_ica_to_decoder(self):
+        if hasattr(self, "analysis_panel") and hasattr(self.analysis_panel, "set_ica_projection"):
+            self.analysis_panel.set_ica_projection(
+                self.data_loader.spatial_proj,
+                enabled=self.data_loader.ica_enabled,
+            )
+
     def _on_toggle_ica(self, checked: bool):
         self.data_loader.ica_enabled = checked
         self.data_loader.apply_ica_rejection(self.sidebar.combo_ica_preset.currentText())
+        self._sync_ica_to_decoder()
         self.engine.clear_stream_buffer()
         self.playback_bar.timeline.refresh_minimap()
 
@@ -322,6 +330,7 @@ class NeuromapMainWindow(QMainWindow):
 
     def _on_ica_preset_changed(self, preset: str):
         self.data_loader.apply_ica_rejection(preset)
+        self._sync_ica_to_decoder()
         self.engine.clear_stream_buffer()
         self.playback_bar.timeline.refresh_minimap()
 
@@ -336,6 +345,7 @@ class NeuromapMainWindow(QMainWindow):
     def _on_recompute_ica(self):
         self.status_label.setText("Status: Re-computing FastICA Spatial Filter...")
         self.data_loader.decompose_fastica()
+        self._sync_ica_to_decoder()
         self.engine.clear_stream_buffer()
         self.playback_bar.timeline.refresh_minimap()
 

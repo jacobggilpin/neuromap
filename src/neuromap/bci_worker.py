@@ -131,6 +131,7 @@ class BCIDecoderWorker(QObject):
         decoder: BaseBCIDecoder | None = None,
         sfreq: float = 160.0,
         hop_ms: int = 100,
+        artifact_pipeline=None,
     ) -> None:
         super().__init__()
         self._ring_buffer = ring_buffer
@@ -138,9 +139,13 @@ class BCIDecoderWorker(QObject):
         self._decoder: BaseBCIDecoder | None = decoder
         self._sfreq = float(sfreq)
         self._hop_ms = max(1, int(hop_ms))
+        self._artifact_pipeline = artifact_pipeline
         self._timer: QTimer | None = None
         self._stop_event = threading.Event()
         self._last_error_msg: str | None = None
+
+    def set_artifact_pipeline(self, pipeline) -> None:
+        self._artifact_pipeline = pipeline
 
     @property
     def decoder(self) -> BaseBCIDecoder | None:
@@ -204,6 +209,8 @@ class BCIDecoderWorker(QObject):
 
         try:
             t0 = time.perf_counter()
+            if self._artifact_pipeline is not None:
+                window = self._artifact_pipeline.process(window, input_unit="V")
             result = self._decoder.predict_result(window, sfreq=self._sfreq, stream_epoch=epoch)
             result.latency_ms = (time.perf_counter() - t0) * 1000.0
             if not (math.isfinite(result.confidence) and math.isfinite(result.latency_ms)):
