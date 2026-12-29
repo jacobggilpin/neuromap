@@ -1,10 +1,11 @@
 """
-neuromap - Analysis Workstation Panel (Phase 4.03 + Real-Time BCI Decoder & Phase 3 UI)
+neuromap - Analysis Workstation Panel (Pluggable MI BCI Decoder + Stale-Epoch Gating)
 Targeted for 1920x1200 Display | High-DPI | Dark Modern Theme
 
 Components:
 - AnalysisPanelWidget: Live Motor Imagery BCI decoder panel (Top-Left section)
-  with EMA-smoothed bipolar confidence gauge and optional 3D C3/C4 ERD feedback hook.
+  with EMA-smoothed bipolar confidence gauge, decoder selector, probability breakdown,
+  and 3D C3/C4 ERD feedback hook.
 """
 
 from __future__ import annotations
@@ -14,13 +15,15 @@ from pathlib import Path
 from typing import Optional
 
 from PyQt5.QtCore import Qt, QThread, QMetaObject
-from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame
+from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QComboBox
 
 from .bci_worker import EEGRingBuffer, BCIDecoderWorker
+from .decoders.base import PredictionResult
 from .ui_components import MotorImageryConfidenceWidget
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_DEFAULT_MODEL_PATH = _REPO_ROOT / "models" / "mi_csp_lda.joblib"
+_MODELS_DIR = _REPO_ROOT / "models"
+_DEFAULT_MODEL_PATH = _MODELS_DIR / "mi_csp_lda.joblib"
 
 
 class AnalysisPanelWidget(QWidget):
@@ -39,6 +42,7 @@ class AnalysisPanelWidget(QWidget):
         sfreq: float = 160.0,
         hop_ms: int = 100,
         ema_alpha: float = 0.35,
+        n_channels: int = 64,
         parent=None,
     ):
         super().__init__(parent)
@@ -49,10 +53,12 @@ class AnalysisPanelWidget(QWidget):
         self._hop_ms = int(hop_ms)
         self._ema_alpha = float(ema_alpha)
 
-        self.bci_buffer = EEGRingBuffer(n_channels=64, window_samples=320)
+        win_samples = max(1, int(round(2.0 * self._sfreq)))
+        self.bci_buffer = EEGRingBuffer(n_channels=n_channels, window_samples=win_samples)
         self.bci_thread: Optional[QThread] = None
         self.bci_worker: Optional[BCIDecoderWorker] = None
         self._stream_epoch: int = 0
+        self._last_result: Optional[PredictionResult] = None
 
         self._init_ui()
 
@@ -75,7 +81,7 @@ class AnalysisPanelWidget(QWidget):
         """)
         h_layout = QHBoxLayout(header)
         h_layout.setContentsMargins(10, 2, 10, 2)
-        h_layout.setSpacing(10)
+        h_layout.setSpacing(8)
 
         title_lbl = QLabel("<span style='color: #00E5FF;'>●</span> ANALYSIS WORKSTATION")
         title_lbl.setStyleSheet(
@@ -84,6 +90,19 @@ class AnalysisPanelWidget(QWidget):
         h_layout.addWidget(title_lbl)
 
         h_layout.addStretch()
+
+        self.decoder_combo = QComboBox()
+        self.decoder_combo.setToolTip("Select trained BCI decoder artifact")
+        self.decoder_combo.addItem("CSP+LDA", str(_MODELS_DIR / "mi_csp_lda.joblib"))
+        self.decoder_combo.addItem("FBCSP", str(_MODELS_DIR / "mi_fbcsp.joblib"))
+        self.decoder_combo.addItem("Riemannian TS+EA", str(_MODELS_DIR / "mi_riemannian_ts.joblib"))
+        # Ensure explicit model_path matches combo selection
+        custom_str = str(self._model_path)
+        idx = self.decoder_combo.findData(custom_str)
+        if idx >= 0:
+            self.decoder_combo.setCurrentIndex(idx)
+        self.decoder_combo.currentIndexChanged.connect(self._on_decoder_combo_changed)
+        h_layout.addWidget(self.decoder_combo)
 
         self.status_lbl = QLabel("BCI Decoder • Standby")
         self.status_lbl.setStyleSheet("color: #7A889B; font-size: 10px;")
@@ -97,7 +116,7 @@ class AnalysisPanelWidget(QWidget):
         c_layout = QVBoxLayout(canvas)
         c_layout.setContentsMargins(24, 16, 24, 16)
         c_layout.setAlignment(Qt.AlignCenter)
-        c_layout.setSpacing(12)
+        c_layout.setSpacing(10)
 
         self.pred_lbl = QLabel("WAITING FOR STREAM")
         self.pred_lbl.setStyleSheet(
@@ -112,6 +131,10 @@ class AnalysisPanelWidget(QWidget):
         self.mi_widget.setMinimumWidth(280)
         self.mi_widget.setMaximumWidth(360)
 
+        self.prob_lbl = QLabel("L: --%  •  Rest: --%  •  R: --%")
+        self.prob_lbl.setStyleSheet("color: #94A3B8; font-size: 10px;")
+        self.prob_lbl.setAlignment(Qt.AlignCenter)
+
         self.metrics_lbl = QLabel("Confidence: --%  •  Latency: -- ms  •  10 Hz (2.0 s window)")
         self.metrics_lbl.setStyleSheet("color: #7A889B; font-size: 11px;")
         self.metrics_lbl.setAlignment(Qt.AlignCenter)
@@ -119,9 +142,27 @@ class AnalysisPanelWidget(QWidget):
 
         c_layout.addWidget(self.pred_lbl)
         c_layout.addWidget(self.mi_widget, alignment=Qt.AlignCenter)
+        c_layout.addWidget(self.prob_lbl)
         c_layout.addWidget(self.metrics_lbl)
 
         layout.addWidget(canvas, stretch=1)
+
+    def _on_decoder_combo_changed(self, idx: int) -> None:
+        target = self.decoder_combo.itemData(idx)
+        if not target:
+            return
+        new_path = Path(str(target))
+        if new_path == self._model_path:
+            return
+        was_running = self.bci_thread is not None and self.bci_thread.isRunning()
+        self.switch_model(new_path, restart=was_running)
+
+    def switch_model(self, model_path: str | Path, restart: bool = True) -> None:
+        """Hot-swap the active decoder model artifact cleanly."""
+        self.stop_decoder()
+        self._model_path = Path(model_path)
+        if restart:
+            self.start_decoder()
 
     def attach_engine(self, engine) -> None:
         """Bind EEGRingBuffer to PlaybackEngine and start the decoder thread."""
@@ -143,12 +184,14 @@ class AnalysisPanelWidget(QWidget):
 
     def reset_display(self) -> None:
         """Reset smoother, labels, and 3D ERD highlight after seek/loop/filter reset."""
-        self._stream_epoch += 1
+        self._stream_epoch = self.bci_buffer.stream_epoch
+        self._last_result = None
         self.mi_widget.reset()
         self.pred_lbl.setText("WAITING FOR STREAM")
         self.pred_lbl.setStyleSheet(
             "color: #E2E8F0; font-size: 18px; font-weight: 800; letter-spacing: 2px;"
         )
+        self.prob_lbl.setText("L: --%  •  Rest: --%  •  R: --%")
         self.metrics_lbl.setText("Confidence: --%  •  Latency: -- ms  •  10 Hz (2.0 s window)")
         if self.topomap_container is not None:
             self.topomap_container.reset_erd()
@@ -158,6 +201,7 @@ class AnalysisPanelWidget(QWidget):
         if self.bci_thread is not None and self.bci_thread.isRunning():
             return
 
+        self._stream_epoch = self.bci_buffer.stream_epoch
         thread = QThread(self)
         worker = BCIDecoderWorker(
             ring_buffer=self.bci_buffer,
@@ -168,7 +212,7 @@ class AnalysisPanelWidget(QWidget):
         worker.moveToThread(thread)
 
         thread.started.connect(worker.start)
-        worker.prediction_ready.connect(self._on_bci_prediction, Qt.QueuedConnection)
+        worker.prediction_result_ready.connect(self._on_bci_result, Qt.QueuedConnection)
         worker.error_occurred.connect(self._on_bci_error, Qt.QueuedConnection)
         thread.finished.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
@@ -187,14 +231,14 @@ class AnalysisPanelWidget(QWidget):
 
         if worker is not None:
             worker.request_stop()
-            try:
-                worker.prediction_ready.disconnect(self._on_bci_prediction)
-            except TypeError:
-                pass
-            try:
-                worker.error_occurred.disconnect(self._on_bci_error)
-            except TypeError:
-                pass
+            for sig, slot in (
+                (worker.prediction_result_ready, self._on_bci_result),
+                (worker.error_occurred, self._on_bci_error),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except TypeError:
+                    pass
 
         if thread is not None:
             if worker is not None:
@@ -221,8 +265,22 @@ class AnalysisPanelWidget(QWidget):
         self.status_lbl.setText("BCI Decoder • Stopped")
         self.status_lbl.setStyleSheet("color: #7A889B; font-size: 10px;")
 
+    def _on_bci_result(self, result: PredictionResult) -> None:
+        """Handle structured PredictionResult with strict stream_epoch stale-prediction gating."""
+        if result.stream_epoch != self.bci_buffer.stream_epoch:
+            return
+        self._last_result = result
+        probs = result.probabilities or {}
+        l_p = probs.get("Left Fist", 0.0) * 100.0
+        r_p = probs.get("Right Fist", 0.0) * 100.0
+        rest_p = probs.get("Rest", 0.0) * 100.0
+        self.prob_lbl.setText(f"L: {l_p:.1f}%  •  Rest: {rest_p:.1f}%  •  R: {r_p:.1f}%")
+        self._on_bci_prediction(result.label, result.confidence, result.latency_ms)
+
     def _on_bci_prediction(self, label: str, confidence: float, latency_ms: float) -> None:
         if not self.bci_buffer.is_ready:
+            return
+        if self._stream_epoch != self.bci_buffer.stream_epoch:
             return
         if not (math.isfinite(confidence) and math.isfinite(latency_ms)):
             return

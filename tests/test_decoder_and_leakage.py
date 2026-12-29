@@ -89,7 +89,7 @@ class TestZeroDataLeakage:
                 self._record["val"] = hashes
                 return self._inner.transform(X)
 
-        def build_spy_pipeline(self_dec):
+        def build_spy_pipeline(self_dec, *_args, **_kwargs):
             return Pipeline(
                 [
                     ("csp", SpyCSP(n_components=self_dec.n_components)),

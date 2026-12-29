@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from PyQt5.QtCore import QObject, QThread, QTimer, pyqtSignal, pyqtSlot
 
-from .decoder import MotorImageryDecoder
+from .decoder import BaseBCIDecoder, load_decoder
 
 
 class EEGRingBuffer:
@@ -26,6 +26,7 @@ class EEGRingBuffer:
         self._buffer = np.zeros((self._n_channels, self._window_samples), dtype=np.float64)
         self._write_idx = 0
         self._total_written = 0
+        self._stream_epoch = 0
         self._lock = threading.Lock()
 
     @property
@@ -35,6 +36,11 @@ class EEGRingBuffer:
     @property
     def window_samples(self) -> int:
         return self._window_samples
+
+    @property
+    def stream_epoch(self) -> int:
+        with self._lock:
+            return self._stream_epoch
 
     @property
     def is_ready(self) -> bool:
@@ -86,38 +92,59 @@ class EEGRingBuffer:
                 axis=1,
             )
 
+    def get_window_with_epoch(self) -> tuple[np.ndarray, int] | None:
+        """Atomically snapshot the current window and its stream_epoch."""
+        with self._lock:
+            if self._total_written < self._window_samples:
+                return None
+            if self._write_idx == 0:
+                win = self._buffer.copy()
+            else:
+                win = np.concatenate(
+                    (self._buffer[:, self._write_idx :], self._buffer[:, : self._write_idx]),
+                    axis=1,
+                )
+            return win, self._stream_epoch
+
     def clear(self) -> None:
-        """Reset buffer state (e.g., on playback seek or stream restart)."""
+        """Reset buffer state and advance stream_epoch (invalidating in-flight predictions)."""
         with self._lock:
             self._buffer.fill(0.0)
             self._write_idx = 0
             self._total_written = 0
+            self._stream_epoch += 1
 
 
 class BCIDecoderWorker(QObject):
-    """Background worker that polls EEGRingBuffer and runs MotorImageryDecoder."""
+    """Background worker that polls EEGRingBuffer and runs any BaseBCIDecoder."""
 
-    # Emits (predicted_label, confidence_0_to_1, inference_latency_ms)
+    # Legacy signal: (predicted_label, confidence_0_to_1, inference_latency_ms)
     prediction_ready = pyqtSignal(str, float, float)
+    # Extended signal carrying PredictionResult (probabilities, abstention, stream_epoch)
+    prediction_result_ready = pyqtSignal(object)
     error_occurred = pyqtSignal(str)
 
     def __init__(
         self,
         ring_buffer: EEGRingBuffer,
         model_path: str | Path | None = None,
-        decoder: MotorImageryDecoder | None = None,
+        decoder: BaseBCIDecoder | None = None,
         sfreq: float = 160.0,
         hop_ms: int = 100,
     ) -> None:
         super().__init__()
         self._ring_buffer = ring_buffer
         self._model_path = Path(model_path) if model_path is not None else None
-        self._decoder = decoder
+        self._decoder: BaseBCIDecoder | None = decoder
         self._sfreq = float(sfreq)
         self._hop_ms = max(1, int(hop_ms))
         self._timer: QTimer | None = None
         self._stop_event = threading.Event()
         self._last_error_msg: str | None = None
+
+    @property
+    def decoder(self) -> BaseBCIDecoder | None:
+        return self._decoder
 
     def request_stop(self) -> None:
         """Thread-safe flag to prevent new timer creation or inference work."""
@@ -137,7 +164,7 @@ class BCIDecoderWorker(QObject):
             if self._decoder is None:
                 if self._model_path is None:
                     raise ValueError("Provide either a fitted decoder or a model_path.")
-                self._decoder = MotorImageryDecoder.load(self._model_path)
+                self._decoder = load_decoder(self._model_path)
             if self._decoder.sfreq > 0.0:
                 self._sfreq = float(self._decoder.sfreq)
         except Exception as exc:
@@ -170,19 +197,21 @@ class BCIDecoderWorker(QObject):
         if self._stop_event.is_set() or self._decoder is None:
             return
 
-        window = self._ring_buffer.get_window()
-        if window is None:
+        snap = self._ring_buffer.get_window_with_epoch()
+        if snap is None:
             return
+        window, epoch = snap
 
         try:
             t0 = time.perf_counter()
-            label, confidence = self._decoder.predict_window(window, sfreq=self._sfreq)
-            latency_ms = (time.perf_counter() - t0) * 1000.0
-            if not (math.isfinite(confidence) and math.isfinite(latency_ms)):
+            result = self._decoder.predict_result(window, sfreq=self._sfreq, stream_epoch=epoch)
+            result.latency_ms = (time.perf_counter() - t0) * 1000.0
+            if not (math.isfinite(result.confidence) and math.isfinite(result.latency_ms)):
                 raise RuntimeError("Inference returned non-finite confidence or latency.")
             self._last_error_msg = None
-            if not self._stop_event.is_set():
-                self.prediction_ready.emit(label, confidence, latency_ms)
+            if not self._stop_event.is_set() and self._ring_buffer.stream_epoch == epoch:
+                self.prediction_result_ready.emit(result)
+                self.prediction_ready.emit(result.label, result.confidence, result.latency_ms)
         except Exception as exc:
             msg = f"BCI inference error: {exc}"
             if msg != self._last_error_msg:
