@@ -381,22 +381,45 @@ class NeuromapMainWindow(QMainWindow):
         else:
             self.showFullScreen()
 
+    def export_bids_session(self, output_dir: str | Path) -> Path:
+        from neuromap.bids_recorder import export_full_session_bids
+        return export_full_session_bids(
+            output_root=output_dir,
+            data_loader=self.data_loader,
+            model_path=getattr(self.analysis_panel, "_model_path", None),
+        )
+
     def _on_export_data(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export Filtered EEG", "filtered_eeg_export.csv", "CSV Files (*.csv)")
-        if path:
-            self.status_label.setText("Exporting filtered dataset to CSV...")
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export EEG (Full CSV or EEG-BIDS Folder)",
+            "filtered_eeg_export.csv",
+            "CSV Files (*.csv);;EEG-BIDS Directory (*)",
+        )
+        if not path:
+            return
+        if "BIDS" in selected_filter:
+            self.status_label.setText("Exporting full session to EEG-BIDS...")
             try:
-                n_ch = self.data_loader.n_channels
-                with open(path, 'w', newline='', encoding='utf-8') as f:
-                    writer = csv.writer(f)
-                    writer.writerow(["Sample_Index", "Time_Sec"] + self.data_loader.channel_names)
-                    for i in range(min(5000, self.data_loader.n_samples)):
-                        t_val = i / self.data_loader.sfreq
-                        row = [i, f"{t_val:.4f}"] + [f"{self.data_loader.filtered_data[c, i]:.2f}" for c in range(n_ch)]
-                        writer.writerow(row)
-                self.status_label.setText(f"Status: Export completed to {path}")
-            except OSError as exc:
-                self.status_label.setText(f"Status: Export failed ({exc})")
+                out_dir = self.export_bids_session(path)
+                self.status_label.setText(f"Status: EEG-BIDS export completed to {out_dir}")
+            except Exception as exc:
+                self.status_label.setText(f"Status: EEG-BIDS export failed ({exc})")
+            return
+
+        self.status_label.setText("Exporting full filtered dataset to CSV...")
+        try:
+            n_ch = self.data_loader.n_channels
+            with open(path, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow(["Sample_Index", "Time_Sec"] + self.data_loader.channel_names)
+                for i in range(self.data_loader.n_samples):
+                    t_val = i / self.data_loader.sfreq
+                    row = [i, f"{t_val:.4f}"] + [f"{self.data_loader.filtered_data[c, i]:.2f}" for c in range(n_ch)]
+                    writer.writerow(row)
+            self.status_label.setText(f"Status: Full export ({self.data_loader.n_samples} samples) completed to {path}")
+        except OSError as exc:
+            self.status_label.setText(f"Status: Export failed ({exc})")
 
     def closeEvent(self, event):
         self.engine.pause()
